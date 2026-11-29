@@ -292,6 +292,8 @@ ok($csp === [], 'nothing this site ships sends a Content-Security-Policy, so sta
 $health = $codes['api/health/signup-volume.php'] ?? '';
 ok(strpos($health, 'stateBehind(null)') !== false && strpos($health, 'FormGuard::countPasses()') !== false && strpos($health, 'SignupBrake::health(') !== false,
    'the health answer is the engine\'s, with the passes and the policy fact above');
+ok(strpos($health, 'FormGuard::countUnreachable()') !== false,
+   'the health answer counts the refusals Cloudflare gave no verdict on (TIER2 line 115, 2026-11-29), so an outage reaches the hourly check');
 
 echo "{$pass} passed, {$fail} failed\n";
 exit($fail === 0 && $pass > 0 ? 0 : 1);

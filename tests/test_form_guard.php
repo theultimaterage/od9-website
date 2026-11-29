@@ -145,6 +145,25 @@ try {
 ok($refused === 'no_page', 'a pass skips Cloudflare\'s question and nothing else: a pass with no page behind it is refused');
 FormGuard::admit('od9-subscribe', $session, $good, ['REMOTE_ADDR' => '198.51.100.22'], $now + 10, 'discord-bot');
 ok(FormGuard::countPasses(86400, time()) === 1, 'a pass that is used is one line in the pass log, which the health answer counts');
+// A Cloudflare outage, through this site's own log folder (2026-11-29, TIER2 line 115): the refusal is written where
+// the health answer counts it. The check is on with the published always-pass keys and a transport that times out.
+ok(FormGuard::countUnreachable(3600, time()) === 0, 'no refusal without a verdict yet: the no_page refusal above is not one');
+FormGuard::$humanCheckOverride = new HumanCheck($cfSite('1', 'AA'), $cfSecret('1'), static function (): string {
+    throw new RuntimeException('Connection timed out after 3001 milliseconds');
+});
+$errorLogBefore = (string) ini_get('error_log');
+ini_set('error_log', $tmp . '/php-errors.log');   // HumanCheck says this server's failure there too
+$outage = null;
+try {
+    FormGuard::admit('od9-subscribe', $session, $good + [HumanCheck::TOKEN_FIELD => $cfToken], ['REMOTE_ADDR' => '198.51.100.23'], $now + 10, null);
+} catch (FormGuardRefused $e) {
+    $outage = $e->reason;
+} finally {
+    ini_set('error_log', $errorLogBefore);
+    FormGuard::$humanCheckOverride = null;
+}
+ok($outage === 'no_human' && FormGuard::countUnreachable(3600, time()) === 1,
+   'a form refused because Cloudflare could not be reached is counted by the health answer from this site\'s own log');
 
 // ---- the hourly limit (moved from the retired guard, now per form) ----
 $over = [];

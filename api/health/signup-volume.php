@@ -1,14 +1,15 @@
 <?php
 /**
  * GET /api/health/signup-volume.php on offda9.com (2026-11-28, piece 4 of the form checks): is the email signup
- * being used by a program, has the site stopped taking signups, is the human check running, and how many passes
- * were used in a day?
+ * being used by a program, has the site stopped taking signups, is the human check running, how many passes were
+ * used in a day, and how many forms were refused in the last hour without a verdict from Cloudflare (2026-11-29:
+ * with the check on, a Cloudflare outage refuses every visitor, and until then only the guard's log said so)?
  *
  * Counts and verdicts only, never an address or a name:
  *
  *     {"status":"OK","signups":4,"confirmed":1,"window_days":7,"reason":"...",
  *      "paused":false,"recent_signups":1,"recent_confirmed":0,"recent_hours":24,
- *      "human_check":"off","passes_24h":1}
+ *      "human_check":"off","passes_24h":1,"unreachable_last_hour":0}
  *
  * The same fields as freshthaband.com's and freshthaplatform.com's answers, built by the same code (the engine's
  * SignupBrake::health, through this site's generated copies under includes/form-checks/), so one reader reads all
@@ -46,7 +47,8 @@ try {
         SignupVolume::count($pdo),
         SignupBrake::count($pdo),
         HumanCheck::fromEnvironment()->stateBehind(null),
-        FormGuard::countPasses()
+        FormGuard::countPasses(),
+        FormGuard::countUnreachable()
     ));
 } catch (Throwable $e) {
     error_log('signup-volume health check could not run: ' . $e->getMessage());
