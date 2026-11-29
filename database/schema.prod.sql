@@ -2468,9 +2468,11 @@ CREATE TABLE `restock_notifications` (
   `product_id` int(11) NOT NULL,
   `variant_size` varchar(20) DEFAULT NULL,
   `email` varchar(255) NOT NULL,
+  `ip_address` varchar(45) DEFAULT NULL COMMENT 'The address that asked, for FormGuard::limit; NULL before 2026-11-28',
   `notified_at` datetime DEFAULT NULL,
   `created_at` datetime DEFAULT current_timestamp(),
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  KEY `idx_sender` (`ip_address`,`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 -- ---- revenue_projections
