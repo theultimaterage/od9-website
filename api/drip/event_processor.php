@@ -76,7 +76,8 @@ try {
     }
 } catch (Throwable $e) {
     $exitCode = 1;
-    echo "[event_processor] welcome: ERROR " . $e->getMessage() . "\n";
+    error_log('[event_processor] welcome: enrolling confirmed signups failed: ' . $e->getMessage());
+    echo "[event_processor] welcome: ERROR, enrolling confirmed signups failed (the error log has why); this run exits 1\n";
 }
 
 $rows = $pdo->query(
@@ -174,7 +175,8 @@ foreach ($rows as $row) {
     } catch (Exception $e) {
         markProcessed($pdo, $logId, 'error:' . substr($e->getMessage(), 0, 80));
         $errored++;
-        echo "  webhook $logId: ERROR " . $e->getMessage() . "\n";
+        error_log("[event_processor] webhook $logId failed: " . $e->getMessage());
+        echo "  webhook $logId: ERROR (the error log has why; its od9_webhook_log row keeps the start of it)\n";
     }
 }
 
