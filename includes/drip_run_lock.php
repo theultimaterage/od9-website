@@ -43,14 +43,16 @@ function od9_drip_run_lock(string $job): void
         $dir = sys_get_temp_dir();
     }
     $path = rtrim($dir, '/\\') . '/od9-drip-' . $job . '.lock';
-    $fh = @fopen($path, 'c');
+    $fh = fopen($path, 'c');
     if ($fh === false) {
-        fwrite(STDERR, "[drip lock: $job] cannot open the run lock $path; not running\n");
+        fwrite(STDERR, "[drip lock: $job] cannot open the run lock $path (" . (error_get_last()['message'] ?? 'no reason given')
+            . "); not running\n");
         exit(1);
     }
     if (!flock($fh, LOCK_EX | LOCK_NB)) {
-        clearstatcache(true, $path);
-        $age = time() - (int) @filemtime($path);
+        // The holder's age, from this run's own handle on the same file: its mtime is the holder's stamp below.
+        // A failed fstat reads as age 0 (held, not stuck), never as decades.
+        $age = time() - (int) (fstat($fh)['mtime'] ?? time());
         if ($age > OD9_DRIP_STUCK_SECONDS) {
             echo "[drip lock: $job] another run has held the lock for " . intdiv($age, 60) . " min, longer than "
                 . intdiv(OD9_DRIP_STUCK_SECONDS, 60) . " min: it looks stuck ($path)\n";
@@ -59,6 +61,11 @@ function od9_drip_run_lock(string $job): void
         echo "[drip lock: $job] another run holds the lock; this one exits without doing anything\n";
         exit(0);
     }
-    @touch($path);
+    // Stamp the time this run took the lock, through its own handle: the write moves the file's mtime, which a run
+    // that finds the lock held reads as this one's age; the line names the holder for whoever reads the file.
+    if (!ftruncate($fh, 0) || fwrite($fh, getmypid() . ' ' . gmdate('Y-m-d\TH:i:s\Z') . "\n") === false || !fflush($fh)) {
+        fwrite(STDERR, "[drip lock: $job] could not stamp the run lock $path (" . (error_get_last()['message'] ?? 'no reason given')
+            . "); a run that finds it held may misread its age\n");
+    }
     $held[$job] = $fh;
 }
