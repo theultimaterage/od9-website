@@ -150,6 +150,9 @@ foreach (['api/drip', 'includes', 'config'] as $d) {
 }
 mkdir("$home/tmp");
 copy("$root/" . LOCK_LIB, "$site/" . LOCK_LIB);
+// The founder's mail hold (includes/email_hold.php) is off in this layout: this test is about the lock, and
+// tests/test_email_hold.php proves the hold.
+file_put_contents("$site/includes/email_hold.php", "<?php\nfunction od9_email_hold(string \$job): void {}\n");
 // The stand-in database stage. With OD9_TEST_HOLD set it marks that it got there (<hold>.ready) and waits for
 // <hold>.go, so a second run can be started while the first is inside, still holding its lock.
 file_put_contents("$site/config/database.php", <<<'PHP'

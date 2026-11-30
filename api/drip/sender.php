@@ -48,6 +48,11 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
 require_once __DIR__ . '/../../includes/drip_run_lock.php';
 od9_drip_run_lock('sender');
 
+// The founder's hold on od9's marketing mail (2026-11-30, until the manifesto is rewritten): while it is on, this
+// run ends here, before the database (includes/email_hold.php says why and how it is lifted).
+require_once __DIR__ . '/../../includes/email_hold.php';
+od9_email_hold('drip_sender');
+
 require_once __DIR__ . '/../../config/database.php';
 
 // Unified mailer — Brevo SMTP (port 2525) on prod, Mailtrap sandbox locally.

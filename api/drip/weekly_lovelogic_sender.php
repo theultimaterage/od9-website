@@ -46,6 +46,13 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
     fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
 })();
 
+// The founder's hold on od9's marketing mail (2026-11-30, until the manifesto is rewritten): while it is on, a run
+// that could send ends here, before the database. --dry-run sends nothing and still runs (includes/email_hold.php).
+require_once __DIR__ . '/../../includes/email_hold.php';
+if (!in_array('--dry-run', array_slice($argv, 1), true)) {
+    od9_email_hold('broadcast');
+}
+
 // Chapter macros ({{ch:ID}}) resolve from data/manifesto-map.json at send time.
 require_once __DIR__ . '/../../includes/chapter_macros.php';
 
