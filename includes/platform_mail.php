@@ -215,6 +215,17 @@ if (!function_exists('od9_send_via_platform')) {
 // Secret comes from $OD9_SYNC_WEBHOOK_SECRET in the environment.
 // --------------------------------------------------------------------------
 if (PHP_SAPI === 'cli' && isset($argv[0]) && realpath($argv[0]) === realpath(__FILE__)) {
+    // No script prints a secret (founder, 2026-11-29). Run directly, this self-test signs with the shared secret,
+    // so what it prints passes through the secret filter, found the way api/drip/sender.php finds it (the deploy
+    // puts the copy in ~/tools/, outside the docroot). Included by a page, this branch never runs.
+    if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
+        for ($d = __DIR__, $p = null; $d !== $p; $p = $d, $d = dirname($d)) {
+            if (is_file($f = $d . '/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+        }
+        $h = getenv('HOME') ?: getenv('USERPROFILE');
+        if ($h && is_file($f = $h . '/.claude/skills/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+        fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
+    })();
     $cmd = $argv[1] ?? 'test';
     if ($cmd === 'test') {
         $r = od9_platform_email_test();

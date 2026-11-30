@@ -15,6 +15,20 @@ declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') { http_response_code(403); exit("CLI only\n"); }
 
+// No script prints a secret (founder, 2026-11-29). From here on, what this script prints passes through the
+// secret filter. The repo keeps its copy in private/tools/, and the deploy maps that folder to ~/tools/ on the
+// server, outside the docroot, where this walk up from the script's folder finds it (here it falls back to the
+// master under ~/.claude). Only the command-line guard above runs first, so a web request is still refused
+// before anything loads. Required by another file, the block leaves that process alone.
+if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
+    for ($d = __DIR__, $p = null; $d !== $p; $p = $d, $d = dirname($d)) {
+        if (is_file($f = $d . '/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+    }
+    $h = getenv('HOME') ?: getenv('USERPROFILE');
+    if ($h && is_file($f = $h . '/.claude/skills/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+    fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
+})();
+
 // DB config — OUTER first (live password, above webroot), then inner repo copy.
 $__cfg = null;
 foreach ([__DIR__ . '/../../../config/database.php', __DIR__ . '/../../config/database.php'] as $__c) {

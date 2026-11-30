@@ -32,3 +32,8 @@
 # checkout makes Linux/WSL reject the hook as `bad interpreter: env bash^M`;
 # git then SKIPS it silently and every fix commit lands ungated.
 tools/git-hooks/* text eol=lf
+
+# The secret filter's copy must stay byte-identical to the master in claude-skills
+# (secret_filter.py --parity, TIER2 L197). It is LF today, so the rule above keeps it, but -text
+# guarantees git never rewrites a byte of it, whatever the master holds next.
+private/tools/secret_filter.php -text

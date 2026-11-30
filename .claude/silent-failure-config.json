@@ -17,7 +17,16 @@
     "insights.php|error-suppression|@file_get_contents() \u2014 suppression turns a diagnosable failu": 2,
     "insights.php|error-suppression|@file_put_contents() \u2014 suppression turns a diagnosable failu": 1,
     "library.php|error-suppression|@file_get_contents() \u2014 suppression turns a diagnosable failu": 1,
-    "music.php|swallowed-catch|catch (Throwable $e) { no log, no rethrow } \u2014 the failure re": 1
+    "music.php|swallowed-catch|catch (Throwable $e) { no log, no rethrow } \u2014 the failure re": 1,
+    "private/tools/secret_filter.php|error-suppression|@fflush() \u2014 suppression turns a diagnosable failure into a w": 1,
+    "private/tools/secret_filter.php|error-suppression|@file_get_contents() \u2014 suppression turns a diagnosable failu": 4,
+    "private/tools/secret_filter.php|error-suppression|@fopen() \u2014 suppression turns a diagnosable failure into a wr": 1,
+    "private/tools/secret_filter.php|error-suppression|@fwrite() \u2014 suppression turns a diagnosable failure into a w": 1,
+    "private/tools/secret_filter.php|error-suppression|@ob_end_flush() \u2014 suppression turns a diagnosable failure in": 1,
+    "private/tools/secret_filter.php|swallowed-catch|catch (RuntimeException $e) { no log, no rethrow } \u2014 the fai": 1,
+    "private/tools/secret_filter.php|swallowed-catch|catch (Throwable $t) { empty } \u2014 the failure reaches nobody": 1,
+    "private/tools/secret_filter.php|swallowed-catch|catch (Throwable $t) { no log, no rethrow } \u2014 the failure re": 4
   },
-  "_note": "Shrink-only ledger. Delete lines as they are fixed; adding one is a deliberate decision, not a formality."
+  "_note": "Shrink-only ledger. Delete lines as they are fixed; adding one is a deliberate decision, not a formality.",
+  "_secret_filter_note": "The eight private/tools/secret_filter.php lines (14 findings) were added deliberately on 2026-11-30 (TIER2 L197 phase 3): they are the secret filter's own swallows, the same 14 the engine's and the band's copies carry. The copy is byte-equal to the master in claude-skills (secret_filter.py --parity), so these lines change only when the master does, and the master's selftest is where those paths are proven."
 }

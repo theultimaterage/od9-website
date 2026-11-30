@@ -1,0 +1,1237 @@
+<?php
+/**
+ * The fleet's one secret filter, for PHP command-line scripts: no script prints a secret.
+ *
+ * Founder, 2026-11-29: "ensure that from now on, EVERY script henceforth is made with a filter that ABSOLUTELY
+ * DOES NOT PRINT SECRETS/KEYS/PASSWORDS/ETC."
+ *
+ * The PHP twin of secret_filter.py (this folder). secret_filter_redact() masks what Python's redact() masks, byte
+ * for byte: `python secret_filter.py --selftest` feeds both the same generated lines and fails on any difference
+ * (TIER2 L185 step 4). Change one, change the other in the same commit; the copies in each repo's tools/ are
+ * byte-identical, and `python secret_filter.py --parity` names any copy that is not.
+ *
+ * A command-line script installs it at its entry, after `<?php` and any declare() or namespace line, before
+ * anything prints (the secret guard's rule 11 hands out these lines):
+ *
+ *     (function () { // no script prints a secret (founder, 2026-11-29)
+ *         for ($d = __DIR__, $p = null; $d !== $p; $p = $d, $d = dirname($d)) {
+ *             if (is_file($f = $d . '/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+ *         }
+ *         $h = getenv('HOME') ?: getenv('USERPROFILE');
+ *         if ($h && is_file($f = $h . '/.claude/skills/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+ *         fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
+ *     })();
+ *
+ * What secret_filter_install() masks, one whole line at a time (each path run on PHP 8.4.11 on 2026-11-29: an
+ * output buffer catches echo but not fwrite(STDOUT); a stream filter catches fwrite; PHP's own error lines on the
+ * terminal pass neither):
+ *   - echo, print, printf, print_r, var_dump, php://output, and what passthru() and system() relay: an output
+ *     buffer the script cannot end, because a script that ends it (the common `while (ob_get_level())
+ *     ob_end_flush();`) would print the rest unmasked. ob_end_flush() on it returns false, so that loop never
+ *     finishes: end only the buffers you started (`while (ob_get_level() > $level)`);
+ *   - fwrite(STDOUT, ...) and fwrite(STDERR, ...): a stream filter on both;
+ *   - PHP's own warning and fatal-error lines where they would reach the terminal around those two
+ *     (display_errors=stderr, or log_errors with no error_log file PHP can open, this machine's default): those
+ *     copies are switched off and the filter prints them masked, in PHP's own format, on STDERR. A copy that
+ *     goes to a log file, or through echo's path (display_errors=1), is left as it was.
+ * What it leaves, and why: a stream the script opens itself on php://stdout, php://stderr or php://fd (that is
+ * how a script writes data, such as a dump, to stdout unmasked, like Python's .buffer); error_log() with no
+ * error_log file (PHP writes it below its streams: write to STDERR instead); a child process handed the terminal
+ * itself (proc_open with STDOUT, pcntl_exec); a warning that a script's own error handler hands back to PHP (only
+ * the last one is printed, masked, at exit); and web pages, since install() does nothing outside the command
+ * line. Text that is not valid UTF-8 is judged byte by byte with the ASCII forms of the same rules. For anything
+ * it leaves, run the whole command through `python secret_filter.py --run -- CMD`, which catches every byte.
+ *
+ * CLI:  php secret_filter.php [--cat FILE... | --scan FILE... | --selftest]   (no argument: stdin to stdout)
+ *
+ * integration-sources: none - the URLs in --selftest are planted text the filter must mask; nothing here calls a
+ * service.
+ */
+
+if (!class_exists('SecretFilter', false)) {
+
+final class SecretFilter
+{
+    const MASK = '<redacted:%s>';
+    /** Python's \s for text, which is str.isspace(): listed by running Python 3.12 here on 2026-11-29. */
+    const WS = '\t\n\x0b\x0c\r\x1c-\x1f \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}';
+    const WS_BYTES = '\t\n\x0b\x0c\r\x1c-\x1f ';
+
+    // ---- 3. names that make the value after them a secret (secret_filter.py's lists, word for word) --------
+    const STRONG = ['secret', 'secrets', 'token', 'password', 'passwd', 'passphrase', 'pwd', 'pass', 'apikey',
+        'session', 'auth', 'authorization', 'cookie', 'credential', 'credentials', 'cred', 'creds', 'private',
+        'privatekey', 'signature', 'sig', 'salt', 'dsn', 'bearer', 'otp', 'totp', 'accesstoken', 'refreshtoken',
+        'secretkey', 'accesskey', 'clientsecret', 'webhooksecret', 'sessionkey', 'sessiontoken'];
+    const BENIGN_WITH_KEY = ['primary', 'foreign', 'sort', 'cache', 'dict', 'map', 'row', 'partition', 'lookup',
+        'group', 'join', 'unique', 'hash', 'public', 'pub', 'idempotency', 'dedupe', 'dedup', 'react', 'item',
+        'object', 'index', 'composite', 'natural', 'surrogate', 'candidate', 'shard', 'routing', 'cluster', 'short',
+        'error', 'errors', 'exception', 'event', 'events', 'binding', 'bindings', 'frame', 'word', 'words', 'name',
+        'names', 'type', 'types', 'count', 'list', 'host', 'hosts', 'checking', 'strict', 'fingerprint'];
+    const LABEL_WORDS = ['scan', 'scanner', 'scans', 'gate', 'gates', 'guard', 'guards', 'filter', 'check', 'checks',
+        'checker', 'skill', 'selftest', 'selftests', 'test', 'tests', 'lint', 'audit', 'count', 'counts', 'type',
+        'kind', 'file', 'files', 'path', 'paths', 'dir', 'folder', 'id', 'ids', 'length', 'len', 'size', 'rotation',
+        'store', 'vault', 'manager', 'policy', 'rule', 'rules', 'output', 'format', 'mode', 'status', 'state',
+        'start', 'end', 'expires', 'expiry', 'ttl', 'timeout', 'max', 'min', 'limit', 'prefix', 'hint', 'label',
+        'field', 'fields', 'env', 'var', 'vars', 'url', 'uri', 'location', 'provider', 'source', 'method', 'scope',
+        'scopes', 'version', 'reset', 'items', 'leak', 'leaks', 'hygiene', 'handling', 'lookup'];
+    const OK_WORDS = ['true', 'false', 'yes', 'no', 'on', 'off', 'none', 'null', 'nil', 'undefined', 'unset', 'set',
+        'missing', 'empty', 'required', 'optional', 'redacted', 'hidden', 'masked', 'present', 'absent', 'ok',
+        'valid', 'invalid', 'expired', 'locked', 'unlocked', 'default', 'enabled', 'disabled', 'n/a', 'na', 'pass',
+        'passed', 'fail', 'failed', 'error', 'errors', 'skipped', 'warn', 'warning', 'clean', 'found', 'healthy',
+        'broken', 'refused', 'allowed', 'blocked'];
+    const SUFFIXES = ['apikey', 'secret', 'token', 'password', 'passwd', 'privatekey', 'accesskey'];
+    const FILE_EXT = 'py|pyw|php|js|mjs|ts|tsx|jsx|json|jsonl|md|txt|log|sh|bash|ps1|yml|yaml|sql|html?|css|xml|ini'
+        . '|cfg|toml|rb|go|rs|java|kt|c|h|cpp|hpp|cs|bat|cmd|csv|lock|snapshot';
+
+    // The patterns, each the Python one with its classes spelled out: {S} is Python's \s, {W} the word characters
+    // of Python's \b, {D} and {DC} its \d (as an atom and inside a class), {ELL} the ellipsis. set() fills them
+    // in for UTF-8 text, or with their ASCII forms for bytes that are not UTF-8.
+    const HUMPS = '(?:[A-Z][a-z]{2,}[0-9]*|[A-Z0-9]+(?=[A-Z][a-z]{2,}|$))+';
+    const SHELL_WORD = '(?:\x5c.|"(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'\x5c])';
+    const PATTERNS = [
+        'word_split' => ['[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])', ''],
+        'placeholder' => ['^(?:<[^<>]*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%\(?[A-Za-z_]*\)?[sd]|\{[A-Za-z_]*\}|\*+'
+            . '|[xX]{3,}|\.{2,}|{ELL}|-+|_+|\?+)$', ''],
+        'number' => ['^[+-]?{D}{1,12}(?:[.,]{D}+)?%?$', ''],
+        'pathlike' => ['^(?:~[/\x5c]|\.{1,2}[/\x5c]|[A-Za-z]:[/\x5c]|/(?=[A-Za-z0-9_.\-]+/))', ''],
+        'ident' => ['^[a-z][a-z0-9]*(?:[_.\-][a-z0-9]+)*$', ''],
+        'hexlike' => ['^[0-9a-fA-F]+(?:-[0-9a-fA-F]+)*$', ''],
+        'run' => ['[A-Za-z0-9+/=_\-]{20,}', ''],
+        'ident_piece' => ['\A(?:[a-z0-9]+|[A-Z0-9]+|' . self::HUMPS . '|[a-z]+' . self::HUMPS . ')\z', ''],
+        'dash_split' => ['[-_]', ''],
+        'safe_urls' => ['https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9\-]+', ''],
+        'url_password' => ['((?<![{W}])[a-z][a-z0-9+.\-]*://[^/{S}:@]+:)([^@{S}/]+)(?=@)', ''],
+        'webhook' => ['(discord(?:app)?\.com/api/webhooks/{D}+/)([A-Za-z0-9_\-]{8,})', 'i'],
+        'curl_user' => ['((?<![A-Za-z0-9\-])(?:-u|--user)[{S}]+[\'"]?[^:{S}\'"]+:)([^{S}\'"]+)', ''],
+        'bearer' => ['((?<![{W}])(?:[Bb]earer|BEARER)[{S}]+)([A-Za-z0-9._~+/=\-]{12,})', ''],
+        'basic' => ['((?<![{W}])(?:[Bb]asic|BASIC)[{S}]+)([A-Za-z0-9+/]{12,}={0,2})', ''],
+        'define' => ['(define\([{S}]*([\'"])(?P<name>[A-Za-z_][A-Za-z0-9_]*)\2[{S}]*,[{S}]*)'
+            . '(?P<val>\'(?:\x5c.|[^\'\x5c\n])*\'|"(?:\x5c.|[^"\x5c\n])*"|[\'"][^\n]*)', ''],
+        'setenv' => ['((?<![{W}])SetEnv[{S}]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[{S}]+)'
+            . '(?P<val>"(?:\x5c.|[^"\x5c\n])*"|[^\n]+)', ''],
+        'assign' => ['(?<![A-Za-z0-9_.\-])(?P<q>["\']?)(?P<name>[A-Za-z_][A-Za-z0-9_.\-]{0,80})(?P=q)'
+            . '(?P<sep>[{S}]*(?:=>|:=|(?<![=!<>])=(?![=>~])|:(?![:/\x5c]))[{S}]*)', ''],
+        'query_value' => ['\G[^&#{S}]*', ''],
+        'file_name' => ['\.(?:' . self::FILE_EXT . ')$', 'i'],
+        'flag' => ['((?<![A-Za-z0-9])--(?P<name>[A-Za-z][A-Za-z0-9_\-]*)(?:[{S}]+|=))'
+            . '(?P<val>(?:\x5c.|"(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'\x5c;&|<>\-])' . self::SHELL_WORD . '*)', ''],
+        'scheme' => ['\A(?:bearer|basic|token|digest|bot)[{S}]+', 'i'],
+        'ws_run' => ['[{S}]+', ''],
+        'strip' => ['\A[{S}]+|[{S}]+\z', ''],
+        'pem_begin' => ['-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', ''],
+        'pem_end' => ['-----END [A-Z0-9 ]*PRIVATE KEY-----', ''],
+        // str.splitlines()'s line ends, as bytes (used only in byte form): \n \v \f \x1c-\x1e, NEL, U+2028, U+2029,
+        // and a \r that is not the first half of \r\n
+        'lines' => ['(?<=[\n\x0b\x0c\x1c\x1d\x1e])|(?<=\xc2\x85)|(?<=\xe2\x80[\xa8\xa9])|(?<=\r)(?!\n)', ''],
+    ];
+    // ---- 1. vendor shapes (Python's \b before a word character is "no word character before") ---------------
+    const PREFIXES = [
+        ['(?<![{W}])sk-ant-[A-Za-z0-9_\-]{10,}', 'anthropic'],
+        ['(?<![{W}])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}', 'openai'],
+        ['(?<![{W}])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', 'github'],
+        ['(?<![{W}])github_pat_[A-Za-z0-9_]{20,}', 'github-pat'],
+        ['(?<![{W}])glpat-[A-Za-z0-9_\-]{20,}', 'gitlab'],
+        ['(?<![{W}])xox[abposr]-[A-Za-z0-9\-]{8,}', 'slack'],
+        ['(?<![{W}])(?:AKIA|ASIA)[A-Z0-9]{16}(?![{W}])', 'aws'],
+        ['(?<![{W}])AIza[0-9A-Za-z_\-]{30,}', 'google'],
+        ['(?<![{W}])ya29\.[0-9A-Za-z_\-]{20,}', 'google'],
+        ['(?<![{W}])(?:EAAA|sq0atp-|sq0csp-|sq0idp-)[A-Za-z0-9_\-]{20,}', 'square'],
+        ['(?<![{W}])EAA[A-Za-z0-9]{20,}', 'meta'],
+        ['(?<![{W}])x(?:key|smtp)sib-[A-Za-z0-9\-]{20,}', 'brevo'],
+        ['(?<![{W}])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}', 'sendgrid'],
+        ['(?<![{W}])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}', 'stripe'],
+        ['(?<![{W}])nvapi-[A-Za-z0-9_\-]{20,}', 'nvidia'],
+        ['(?<![{W}])r8_[A-Za-z0-9]{20,}', 'replicate'],
+        ['(?<![{W}])hf_[A-Za-z0-9]{20,}', 'huggingface'],
+        ['(?<![{W}])npm_[A-Za-z0-9]{30,}', 'npm'],
+        ['(?<![{W}])[MNO][A-Za-z{DC}_\-]{23,27}\.[A-Za-z{DC}_\-]{6}\.[A-Za-z{DC}_\-]{27,}', 'discord-bot'],
+        ['(?<![{W}])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}', 'jwt'],
+    ];
+
+    private static array $sets = [];
+    private static array $words = [];
+    private static bool $utf = true;
+    private static float $envAt = -10.0;
+    private static array $envValues = [];
+    private static bool $installed = false;
+    private static bool $takeDisplay = false;
+    private static bool $takeLog = false;
+    private static $prevHandler = null;
+    private static string $lastSeen = '';
+
+    /** The compiled patterns for UTF-8 text ($utf) or for bytes. */
+    private static function set(bool $utf): array
+    {
+        $i = $utf ? 1 : 0;
+        if (!isset(self::$sets[$i])) {
+            $rep = $utf
+                ? ['{S}' => self::WS, '{W}' => '\p{L}\p{N}_', '{D}' => '\p{Nd}', '{DC}' => '\p{Nd}', '{ELL}' => '\x{2026}']
+                : ['{S}' => self::WS_BYTES, '{W}' => 'A-Za-z0-9_\x80-\xff', '{D}' => '[0-9]', '{DC}' => '0-9',
+                   '{ELL}' => '\xe2\x80\xa6'];
+            $mod = $utf ? 'u' : '';
+            $set = [];
+            foreach (self::PATTERNS as $k => [$body, $flags]) {
+                $set[$k] = "\x01" . strtr($body, $rep) . "\x01" . $mod . $flags;
+            }
+            foreach (self::PREFIXES as $n => [$body, $_tag]) {
+                $set['prefix' . $n] = "\x01" . strtr($body, $rep) . "\x01" . $mod;
+            }
+            self::$sets[$i] = $set;
+        }
+        return self::$sets[$i];
+    }
+
+    private static function words(): array
+    {
+        if (!self::$words) {
+            self::$words = [
+                'strong' => array_flip(self::STRONG),
+                'benign' => array_flip(self::BENIGN_WITH_KEY),
+                'label' => array_flip(array_merge(self::LABEL_WORDS, self::BENIGN_WITH_KEY)),
+                'ok' => array_flip(self::OK_WORDS),
+            ];
+        }
+        return self::$words;
+    }
+
+    /** preg_match against the current text's pattern; a regex failure throws, so a line is never passed unjudged. */
+    private static function is(string $key, string $s, &$m = null, int $flags = 0, int $offset = 0, ?bool $utf = null): bool
+    {
+        $r = preg_match(self::set($utf ?? self::$utf)[$key], $s, $m, $flags, $offset);
+        if ($r === false) {
+            throw new RuntimeException('secret_filter: regex ' . $key . ' failed (' . preg_last_error() . ')');
+        }
+        return $r === 1;
+    }
+
+    private static function sub(string $key, callable $fn, string $s, int $flags = 0): string
+    {
+        $r = preg_replace_callback(self::set(self::$utf)[$key], $fn, $s, -1, $count, $flags);
+        if ($r === null) {
+            throw new RuntimeException('secret_filter: regex ' . $key . ' failed (' . preg_last_error() . ')');
+        }
+        return $r;
+    }
+
+    private static function split(string $key, string $s, bool $utf): array
+    {
+        $r = preg_split(self::set($utf)[$key], $s, -1, PREG_SPLIT_NO_EMPTY);
+        if ($r === false) {
+            throw new RuntimeException('secret_filter: regex ' . $key . ' failed (' . preg_last_error() . ')');
+        }
+        return $r;
+    }
+
+    private static function note(?array &$found, string $kind): void
+    {
+        if ($found !== null) {
+            $found[] = $kind;
+        }
+    }
+
+    private static function strip(string $s): string
+    {
+        $r = preg_replace(self::set(self::$utf)['strip'], '', $s);
+        if ($r === null) {
+            throw new RuntimeException('secret_filter: regex strip failed');
+        }
+        return $r;
+    }
+
+    /** Python's len(): characters for UTF-8 text, bytes otherwise. */
+    private static function len(string $s): int
+    {
+        if (!self::$utf) {
+            return strlen($s);
+        }
+        return function_exists('mb_strlen') ? mb_strlen($s, 'UTF-8') : (int) preg_match_all('/./su', $s);
+    }
+
+    private static function lower(string $s): string
+    {
+        return self::$utf && function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s);
+    }
+
+    /** 'strong', 'weak' (a bare 'key') or null for a name that does not mark a secret. */
+    public static function nameKind(?string $name): ?string
+    {
+        $w = self::words();
+        $words = [];
+        foreach (self::split('word_split', (string) $name, false) as $p) {
+            $words[] = strtolower($p);
+        }
+        if (!$words) {
+            return null;
+        }
+        $head = $words[count($words) - 1];
+        $secretish = false;
+        foreach ($words as $x) {
+            if (isset($w['strong'][$x]) || $x === 'key') {
+                $secretish = true;
+                break;
+            }
+        }
+        if (count($words) > 1 && isset($w['label'][$head]) && $secretish) {
+            return null;
+        }
+        if ($head === 'key') {
+            $others = array_slice($words, 0, -1);
+            if (!$others) {
+                return 'weak';
+            }
+            foreach ($others as $x) {
+                if (!isset($w['benign'][$x])) {
+                    return 'strong';
+                }
+            }
+            return null;
+        }
+        if ($secretish) {
+            return 'strong';
+        }
+        $joined = implode('', $words);
+        foreach (self::SUFFIXES as $suf) {
+            if (str_ends_with($joined, $suf)) {
+                return 'strong';
+            }
+        }
+        return null;
+    }
+
+    // ---- 4. random-looking runs (always ASCII: they are runs of [A-Za-z0-9+/=_-]) -------------------------
+    private static function mixed(string $s): bool
+    {
+        return preg_match('/[A-Z]/', $s) === 1 && preg_match('/[a-z]/', $s) === 1 && preg_match('/[0-9]/', $s) === 1;
+    }
+
+    private static function wordish(string $s): bool
+    {
+        $pieces = self::split('dash_split', $s, false);
+        if (!$pieces) {
+            return false;
+        }
+        foreach ($pieces as $p) {
+            if (!self::is('ident_piece', $p, $m, 0, 0, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static function looksRandom(string $s): bool
+    {
+        return strlen($s) >= 8 && self::mixed($s) && !self::wordish($s) && !self::is('hexlike', $s, $m, 0, 0, false);
+    }
+
+    private static function randomRun(string $run): bool
+    {
+        $core = rtrim($run, '=');
+        $marked = str_contains($core, '+') || strlen($core) < strlen($run);
+        if (str_contains($core, '/')) {
+            $segs = array_values(array_filter(explode('/', $core), fn($x) => $x !== ''));
+            if (strlen($core) < 32) {
+                return false;
+            }
+            foreach ($segs as $sg) {
+                if (strlen($sg) >= 20 && self::looksRandom($sg)) {
+                    return true;
+                }
+            }
+            if ($marked) {
+                foreach ($segs as $sg) {
+                    if (self::looksRandom($sg)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return (strlen($core) >= 40 && self::looksRandom($core)) || ($marked && strlen($core) >= 32 && self::looksRandom($core));
+    }
+
+    private static function hasRandomRun(string $s): bool
+    {
+        $r = preg_match_all(self::set(self::$utf)['run'], $s, $mm);
+        if ($r === false) {
+            throw new RuntimeException('secret_filter: regex run failed');
+        }
+        foreach ($mm[0] as $run) {
+            if (self::randomRun($run)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function valueExempt(string $value, string $kind): bool
+    {
+        $v = self::strip($value);
+        if ($v === '' || str_starts_with($v, '<redacted')) {
+            return true;
+        }
+        if (self::is('placeholder', $v) || isset(self::words()['ok'][self::lower($v)]) || self::is('number', $v)) {
+            return true;
+        }
+        if ((self::is('pathlike', $v) || self::is('file_name', $v)) && !self::hasRandomRun($v)) {
+            return true;
+        }
+        if ($kind === 'weak' && (self::len($v) <= 4 || (self::len($v) <= 64 && self::is('ident', $v)))) {
+            return true;
+        }
+        return false;
+    }
+
+    /** Where the value that starts at $s[$start] ends (secret_filter.py's _value_extent, in bytes). */
+    private static function valueExtent(string $s, int $start, bool $query): int
+    {
+        $n = strlen($s);
+        $c = $start < $n ? $s[$start] : '';
+        if ($c === '"' || $c === "'") {
+            $i = $start + 1;
+            while ($i < $n) {
+                if ($s[$i] === '\\') {
+                    $i += 2;
+                    continue;
+                }
+                if ($s[$i] === $c) {
+                    return $i + 1;
+                }
+                $i++;
+            }
+            return $n;
+        }
+        if ($query) {
+            return self::is('query_value', $s, $m, 0, $start) ? $start + strlen($m[0]) : $start;
+        }
+        return $n;
+    }
+
+    private static function maskAssignments(string $s, ?array &$found): string
+    {
+        $out = '';
+        $pos = $scan = 0;
+        $n = strlen($s);
+        while (self::is('assign', $s, $m, PREG_OFFSET_CAPTURE, $scan)) {
+            $name = $m['name'][0];
+            $start = $m[0][1];
+            $vstart = $start + strlen($m[0][0]);
+            $kind = self::nameKind($name);
+            if ($kind === null || $vstart >= $n || (str_contains($m['sep'][0], ':') && self::is('file_name', $name))) {
+                $scan = $vstart;
+                continue;
+            }
+            $end = self::valueExtent($s, $vstart, $start > 0 && ($s[$start - 1] === '?' || $s[$start - 1] === '&'));
+            $val = (string) substr($s, $vstart, $end - $vstart);
+            $q = ($val !== '' && ($val[0] === '"' || $val[0] === "'")) ? $val[0] : '';
+            $closed = $q !== '' && strlen($val) >= 2 && str_ends_with($val, $q);
+            $inner = $closed ? (string) substr($val, 1, -1) : (string) substr($val, strlen($q));
+            if ($q !== '') {
+                $first = $inner;
+            } else {
+                $parts = self::split('ws_run', $inner, self::$utf);
+                $first = rtrim($parts[0] ?? '', ",;)]}'\"");
+            }
+            if (self::valueExempt($first, $kind)) {
+                $scan = max($vstart, $vstart + ($q !== '' ? strlen($val) : strlen($first)));
+                continue;
+            }
+            self::note($found, 'named');
+            $out .= substr($s, $pos, $vstart - $pos) . $q . sprintf(self::MASK, 'named') . ($closed ? $q : '');
+            $pos = $scan = $end;
+        }
+        return $out . substr($s, $pos);
+    }
+
+    private static function unquote(string $val): array
+    {
+        if (strlen($val) >= 2 && ($val[0] === '"' || $val[0] === "'") && $val[strlen($val) - 1] === $val[0]) {
+            return [$val[0], (string) substr($val, 1, -1)];
+        }
+        return ['', $val];
+    }
+
+    /** The masked form of $val when $name marks a secret and $val is not an ordinary value, else null. */
+    private static function maskedValue(string $name, string $val, ?array &$found, string $tag): ?string
+    {
+        $kind = self::nameKind($name);
+        if ($kind === null) {
+            return null;
+        }
+        [$q, $inner] = self::unquote($val);
+        $head = self::is('scheme', $inner, $m) ? $m[0] : '';
+        $rest = (string) substr($inner, strlen($head));
+        $hasHead = $head !== '' && $rest !== '';
+        $body = $hasHead ? $rest : $inner;
+        if (self::valueExempt($body, $kind)) {
+            return null;
+        }
+        self::note($found, $tag);
+        return $q . ($hasHead ? $head : '') . sprintf(self::MASK, $tag) . $q;
+    }
+
+    // ---- 5. this process's own secret-named variables ------------------------------------------------------
+    private static function envSecretValues(): array
+    {
+        $now = hrtime(true) / 1e9;
+        if ($now - self::$envAt <= 1.0) {
+            return self::$envValues;
+        }
+        $saved = self::$utf;
+        $vals = [];
+        try {
+            foreach ((array) getenv() as $k => $v) {
+                $v = (string) $v;
+                self::$utf = preg_match('//u', $v) === 1;
+                try {
+                    $v = self::strip($v);
+                    if (self::len($v) < 8 || self::nameKind((string) $k) !== 'strong') {
+                        continue;
+                    }
+                    if (self::valueExempt($v, 'strong') || self::is('hexlike', $v)
+                        || (self::is('pathlike', $v) && !self::hasRandomRun($v))) {
+                        continue;
+                    }
+                    $vals[$v] = strlen($v);
+                } catch (RuntimeException $e) {
+                    $vals[$v] = strlen($v);   // a value the rules cannot read is masked by its bytes anyway
+                }
+            }
+        } finally {
+            self::$utf = $saved;
+        }
+        arsort($vals);
+        self::$envValues = array_map('strval', array_keys($vals));
+        self::$envAt = $now;
+        return self::$envValues;
+    }
+
+    /** @internal one line, no line end, through every line rule. */
+    public static function redactLine(string $s, ?array &$found = null): string
+    {
+        if ($s === '') {
+            return $s;
+        }
+        $saved = self::$utf;
+        self::$utf = preg_match('//u', $s) === 1;
+        try {
+            return self::lineRules($s, $found);
+        } finally {
+            self::$utf = $saved;
+        }
+    }
+
+    private static function lineRules(string $s, ?array &$found): string
+    {
+        foreach (self::envSecretValues() as $v) {
+            if ($v !== '' && str_contains($s, $v)) {
+                $s = str_replace($v, sprintf(self::MASK, 'env'), $s);
+                self::note($found, 'env');
+            }
+        }
+        foreach ([['url_password', 'url-password'], ['webhook', 'webhook'], ['curl_user', 'curl-password'],
+                  ['bearer', 'bearer'], ['basic', 'basic-auth']] as [$key, $tag]) {
+            $s = self::sub($key, function ($m) use ($tag, &$found) {
+                if (str_starts_with($m[2], '<redacted') || self::is('placeholder', $m[2])) {
+                    return $m[0];
+                }
+                self::note($found, $tag);
+                return $m[1] . sprintf(self::MASK, $tag);
+            }, $s);
+        }
+        foreach (self::PREFIXES as $n => [$_body, $tag]) {
+            $s = self::sub('prefix' . $n, function ($m) use ($tag, &$found) {
+                self::note($found, $tag);
+                return sprintf(self::MASK, $tag);
+            }, $s);
+        }
+        $named = function ($m, $tag) use (&$found) {
+            $masked = self::maskedValue($m['name'], $m['val'], $found, $tag);
+            return $masked === null ? $m[0] : $m[1] . $masked;
+        };
+        $s = self::sub('define', fn($m) => $named($m, 'named'), $s);
+        $s = self::sub('setenv', fn($m) => $named($m, 'named'), $s);
+        $s = self::maskAssignments($s, $found);
+        $s = self::sub('flag', fn($m) => $named($m, 'flag'), $s);
+
+        $safe = [];
+        if (preg_match_all(self::set(self::$utf)['safe_urls'], $s, $mm, PREG_OFFSET_CAPTURE) === false) {
+            throw new RuntimeException('secret_filter: regex safe_urls failed');
+        }
+        foreach ($mm[0] as [$t, $o]) {
+            $safe[] = [$o, $o + strlen($t)];
+        }
+        return self::sub('run', function ($m) use ($safe, &$found) {
+            [$t, $o] = $m[0];
+            foreach ($safe as [$a, $b]) {
+                if ($a <= $o && $o < $b) {
+                    return $t;
+                }
+            }
+            if (!self::randomRun($t)) {
+                return $t;
+            }
+            self::note($found, 'random');
+            return sprintf(self::MASK, 'random');
+        }, $s, PREG_OFFSET_CAPTURE);
+    }
+
+    /** @internal a PEM boundary in a line (ASCII patterns, judged as bytes). */
+    public static function pem(string $which, string $s, int $offset = 0): ?array
+    {
+        return self::is($which, $s, $m, PREG_OFFSET_CAPTURE, $offset, false) ? [$m[0][1], $m[0][1] + strlen($m[0][0])] : null;
+    }
+
+    /** str.splitlines(keepends=True) */
+    public static function splitLines(string $text): array
+    {
+        return self::split('lines', $text, false);
+    }
+
+    /** The complete lines at the front of $carry (or, past 64 KiB with no line end, all of it up to a whole
+     * character), taken out of it. */
+    public static function takeLines(string &$carry): string
+    {
+        $cut = strrpos($carry, "\n");
+        if ($cut !== false) {
+            $done = substr($carry, 0, $cut + 1);
+            $carry = (string) substr($carry, $cut + 1);
+            return $done;
+        }
+        if (strlen($carry) <= 65536) {
+            return '';
+        }
+        $at = strlen($carry);
+        $i = $at - 1;
+        $k = 0;
+        while ($i >= 0 && $k < 3 && (ord($carry[$i]) & 0xC0) === 0x80) {
+            $i--;
+            $k++;
+        }
+        if ($i >= 0) {
+            $lead = ord($carry[$i]);
+            $need = $lead >= 0xF0 ? 4 : ($lead >= 0xE0 ? 3 : ($lead >= 0xC0 ? 2 : 1));
+            if ($need > 1 && $at - $i < $need) {
+                $at = $i;
+            }
+        }
+        $done = substr($carry, 0, $at);
+        $carry = (string) substr($carry, $at);
+        return $done;
+    }
+
+    public static function redact($text, ?array &$found = null): string
+    {
+        if ($text === null) {
+            return '';
+        }
+        return (new SecretFilterRedactor())->feed((string) $text, $found);
+    }
+
+    public static function hasSecret($text): bool
+    {
+        $found = [];
+        self::redact($text, $found);
+        return (bool) $found;
+    }
+
+    // ---- install(): a script's own output ----------------------------------------------------------------------
+    public static function install(): void
+    {
+        if (self::$installed || (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg')) {
+            return;
+        }
+        self::$installed = true;
+        ob_start([SecretFilterOutput::class, 'handle'], 1, PHP_OUTPUT_HANDLER_CLEANABLE | PHP_OUTPUT_HANDLER_FLUSHABLE);
+        if (!in_array('secret_filter.mask', stream_get_filters(), true)) {
+            stream_filter_register('secret_filter.mask', SecretFilterStream::class);
+        }
+        foreach (['stdout' => 'STDOUT', 'stderr' => 'STDERR'] as $tag => $const) {
+            if (defined($const)) {
+                stream_filter_append(constant($const), 'secret_filter.mask', STREAM_FILTER_WRITE, $tag);
+            }
+        }
+        // PHP writes these two copies of an error line to the terminal below both of the above
+        self::$takeDisplay = strtolower(trim((string) ini_get('display_errors'))) === 'stderr';
+        self::$takeLog = filter_var(ini_get('log_errors'), FILTER_VALIDATE_BOOLEAN) && !self::logLandsInAFile((string) ini_get('error_log'));
+        if (self::$takeDisplay) {
+            ini_set('display_errors', '0');
+        }
+        if (self::$takeLog) {
+            ini_set('log_errors', '0');
+        }
+        if (self::$takeDisplay || self::$takeLog) {
+            self::$prevHandler = set_error_handler([self::class, 'onError']);
+        }
+        register_shutdown_function([self::class, 'atShutdown']);
+    }
+
+    /**
+     * Whether PHP's log copy of an error line lands in a file (or the system log) instead of on the terminal.
+     * PHP opens error_log for append, creating it, and when that open fails it hands the line to the SAPI's own
+     * logger, which on the command line writes it to stderr below the stream filter (php_log_err_with_severity
+     * in main/main.c). Until 2026-11-30 any error_log that was set counted as a file here, so XAMPP's php.ini,
+     * whose error_log names a logs/ folder that does not exist, printed every warning and fatal unmasked on PHP
+     * 8.5 (TIER2 L197).
+     */
+    private static function logLandsInAFile(string $log): bool
+    {
+        $log = trim($log);
+        if ($log === '') {
+            return false;
+        }
+        if (strtolower($log) === 'syslog') {
+            return true;
+        }
+        if (file_exists($log)) {
+            return is_file($log) && is_writable($log);
+        }
+        $dir = dirname($log);
+        return is_dir($dir) && is_writable($dir);
+    }
+
+    /** @internal set_error_handler: print the copies PHP would have put on the terminal, masked, then go on. */
+    public static function onError(int $no, string $msg, string $file = '', int $line = 0): bool
+    {
+        self::$lastSeen = $no . '|' . $msg . '|' . $file . '|' . $line;
+        if (error_reporting() & $no) {
+            self::printError($no, $msg, $file, $line);
+        }
+        if (self::$prevHandler !== null) {
+            return (bool) call_user_func(self::$prevHandler, $no, $msg, $file, $line);
+        }
+        return false;
+    }
+
+    private static function printError(int $no, string $msg, string $file, int $line): void
+    {
+        $type = self::errorType($no);
+        $text = (self::$takeLog ? "PHP {$type}:  {$msg} in {$file} on line {$line}\n" : '')
+            . (self::$takeDisplay ? "{$type}: {$msg} in {$file} on line {$line}\n" : '');
+        if ($text !== '' && defined('STDERR')) {
+            @fwrite(STDERR, $text);   // through the stream filter
+        }
+    }
+
+    private static function errorType(int $no): string
+    {
+        switch ($no) {
+            case E_ERROR:
+            case E_CORE_ERROR:
+            case E_COMPILE_ERROR:
+            case E_USER_ERROR:
+                return 'Fatal error';
+            case E_RECOVERABLE_ERROR:
+                return 'Recoverable fatal error';
+            case E_WARNING:
+            case E_CORE_WARNING:
+            case E_COMPILE_WARNING:
+            case E_USER_WARNING:
+                return 'Warning';
+            case E_PARSE:
+                return 'Parse error';
+            case E_NOTICE:
+            case E_USER_NOTICE:
+                return 'Notice';
+            case E_DEPRECATED:
+            case E_USER_DEPRECATED:
+                return 'Deprecated';
+        }
+        return 'Unknown error';
+    }
+
+    /** @internal a fatal error (or a warning its handler never saw) is printed masked; then the held partial lines. */
+    public static function atShutdown(): void
+    {
+        try {
+            if (self::$takeDisplay || self::$takeLog) {
+                $e = error_get_last();
+                if ($e !== null && self::$lastSeen !== $e['type'] . '|' . $e['message'] . '|' . $e['file'] . '|' . $e['line']) {
+                    self::printError((int) $e['type'], (string) $e['message'], (string) $e['file'], (int) $e['line']);
+                }
+            }
+        } catch (Throwable $t) {
+            // never change the script's exit code from here
+        }
+        register_shutdown_function([self::class, 'flushStreams']);   // again, after the script's own shutdown functions
+        self::flushStreams();
+    }
+
+    /** @internal */
+    public static function flushStreams(): void
+    {
+        foreach (['STDOUT', 'STDERR'] as $c) {
+            if (defined($c)) {
+                @fflush(constant($c));
+            }
+        }
+    }
+}
+
+/** Line rules plus the one rule that spans lines: a PEM private-key block. */
+final class SecretFilterRedactor
+{
+    private bool $inPem = false;
+
+    public function line(string $body, ?array &$found = null): string
+    {
+        $mask = sprintf(SecretFilter::MASK, 'private-key');
+        try {
+            if ($this->inPem) {
+                $e = SecretFilter::pem('pem_end', $body);
+                if ($e === null) {
+                    return $mask;
+                }
+                $this->inPem = false;
+                return $mask . SecretFilter::redactLine((string) substr($body, $e[1]), $found);
+            }
+            $b = SecretFilter::pem('pem_begin', $body);
+            if ($b === null) {
+                return SecretFilter::redactLine($body, $found);
+            }
+            if ($found !== null) {
+                $found[] = 'private-key';
+            }
+            $e = SecretFilter::pem('pem_end', $body, $b[1]);
+            if ($e !== null) {
+                return SecretFilter::redactLine((string) substr($body, 0, $b[0]), $found) . $mask
+                    . SecretFilter::redactLine((string) substr($body, $e[1]), $found);
+            }
+            $this->inPem = true;
+            return SecretFilter::redactLine((string) substr($body, 0, $b[0]), $found) . $mask;
+        } catch (Throwable $t) {
+            return sprintf(SecretFilter::MASK, 'filter-error');   // a line the rules could not judge is not printed
+        }
+    }
+
+    public function feed(string $text, ?array &$found = null): string
+    {
+        try {
+            $lines = SecretFilter::splitLines($text);
+        } catch (Throwable $t) {
+            return sprintf(SecretFilter::MASK, 'filter-error') . "\n";
+        }
+        $out = '';
+        foreach ($lines as $raw) {
+            $body = rtrim($raw, "\r\n");
+            $out .= $this->line($body, $found) . substr($raw, strlen($body));
+        }
+        return $out;
+    }
+}
+
+/** The output buffer under echo and print: whole lines out, masked. */
+final class SecretFilterOutput
+{
+    private static string $carry = '';
+    private static ?SecretFilterRedactor $redactor = null;
+
+    public static function handle(string $buf, int $phase): string
+    {
+        try {
+            self::$redactor ??= new SecretFilterRedactor();
+            if ($phase & PHP_OUTPUT_HANDLER_CLEAN) {
+                self::$carry = '';
+                return '';
+            }
+            self::$carry .= $buf;
+            if ($phase & (PHP_OUTPUT_HANDLER_FLUSH | PHP_OUTPUT_HANDLER_FINAL)) {
+                $done = self::$carry;
+                self::$carry = '';
+            } else {
+                $done = SecretFilter::takeLines(self::$carry);
+            }
+            return $done === '' ? '' : self::$redactor->feed($done);
+        } catch (Throwable $t) {
+            self::$carry = '';
+            return sprintf(SecretFilter::MASK, 'filter-error') . "\n";
+        }
+    }
+}
+
+/** The stream filter on STDOUT and STDERR: whole lines out, masked; a flush or the close lets the rest out. */
+final class SecretFilterStream extends php_user_filter
+{
+    private string $carry = '';
+    private ?SecretFilterRedactor $redactor = null;
+
+    public function filter($in, $out, &$consumed, $closing): int
+    {
+        try {
+            $this->redactor ??= new SecretFilterRedactor();
+            $data = '';
+            $bucket = null;
+            while ($b = stream_bucket_make_writeable($in)) {
+                $data .= $b->data;
+                $consumed += $b->datalen;
+                $bucket = $b;
+            }
+            $this->carry .= $data;
+            if ($closing || $bucket === null) {   // fflush() calls with no data; the close comes once
+                $done = $this->carry;
+                $this->carry = '';
+            } else {
+                $done = SecretFilter::takeLines($this->carry);
+            }
+            if ($done === '') {
+                return $bucket === null ? PSFS_PASS_ON : PSFS_FEED_ME;
+            }
+            $text = $this->redactor->feed($done);
+            if ($bucket !== null) {
+                $bucket->data = $text;
+                stream_bucket_append($out, $bucket);
+                return PSFS_PASS_ON;
+            }
+            if (!$closing) {
+                stream_bucket_append($out, stream_bucket_new($this->stream, $text));
+                return PSFS_PASS_ON;
+            }
+            // at the close the stream can no longer make a bucket (PHP 8.4: TypeError): write the masked rest
+            $fh = @fopen($this->params === 'stderr' ? 'php://stderr' : 'php://stdout', 'wb');
+            if ($fh) {
+                fwrite($fh, $text);
+                fclose($fh);
+            }
+            return PSFS_PASS_ON;
+        } catch (Throwable $t) {
+            $this->carry = '';
+            return PSFS_FEED_ME;   // never let unjudged bytes through, never throw (a throw here sets exit code 255)
+        }
+    }
+}
+
+final class SecretFilterCli
+{
+    public static function main(array $args): int
+    {
+        secret_filter_install();
+        $cmd = $args[0] ?? null;
+        if ($cmd === '--selftest') {
+            return self::selftest();
+        }
+        if ($cmd === '--scan') {
+            return count($args) > 1 ? self::scan(array_slice($args, 1)) : 2;
+        }
+        if ($cmd === '--cat') {
+            return count($args) > 1 ? self::cat(array_slice($args, 1)) : 2;
+        }
+        if ($cmd !== null) {
+            echo "usage: php secret_filter.php [--cat FILE... | --scan FILE... | --selftest]  (no argument: stdin to stdout)\n";
+            return 2;
+        }
+        while (($line = fgets(STDIN)) !== false) {
+            echo $line;
+        }
+        return 0;
+    }
+
+    private static function cat(array $paths): int
+    {
+        $bad = 0;
+        foreach ($paths as $p) {
+            $t = is_file($p) ? @file_get_contents($p) : false;
+            if ($t === false) {
+                echo $p . ": unreadable\n";
+                $bad++;
+                continue;
+            }
+            echo $t;
+        }
+        return $bad ? 2 : 0;
+    }
+
+    private static function scan(array $paths): int
+    {
+        $hits = $bad = 0;
+        foreach ($paths as $p) {
+            $t = is_file($p) ? @file_get_contents($p) : false;
+            if ($t === false) {
+                echo $p . ": unreadable\n";
+                $bad++;
+                continue;
+            }
+            $r = new SecretFilterRedactor();
+            $n = 0;
+            foreach (SecretFilter::splitLines($t) as $raw) {
+                $n++;
+                $found = [];
+                $r->line(rtrim($raw, "\r\n\x0b\x0c\x1c\x1d\x1e"), $found);
+                if ($found) {
+                    $hits++;
+                    $kinds = array_values(array_unique($found));
+                    sort($kinds);
+                    echo $p . ':' . $n . ': ' . implode(', ', $kinds) . "\n";
+                }
+            }
+        }
+        echo 'scan: ' . $hits . ' line(s) with a secret-shaped value in ' . count($paths) . " file(s)\n";
+        return $hits ? 1 : ($bad ? 2 : 0);
+    }
+
+    private static function selftest(): int
+    {
+        $ok = true;
+        $check = function (string $name, $passed, string $detail = '') use (&$ok) {
+            $ok = $ok && (bool) $passed;
+            echo 'selftest: ' . $name . ' -> ' . ($passed ? 'ok' : 'WRONG ' . $detail) . "\n";
+        };
+        $j = fn(string ...$p) => implode('', $p);
+        // Planted secrets, each joined from parts (the Python selftest's own values): no file holds a key-shaped
+        // string, and a failure says only whether the value leaked, never the value.
+        $vendor = [
+            'anthropic' => $j('sk-', 'ant-', 'api03-', str_repeat('Ab1Cd2Ef3Gh4', 3)),
+            'openai' => $j('sk-', 'proj-', str_repeat('Qw9Er8Ty7Ui6', 2)),
+            'github' => $j('gh', 'p_', 'Zx1Cv2Bn3Mm4Lk5Jh6Gf7Ds8'),
+            'github-pat' => $j('github', '_pat_', '11ABCDEFG0', 'abcdefghij', 'KLMNOP1234'),
+            'slack' => $j('xo', 'xb-', '1234567890-', 'abcdEFGHijkl'),
+            'aws' => $j('AK', 'IA', 'QWERTYUIOP', 'ASDFGH'),
+            'google' => $j('AI', 'za', 'SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q'),
+            'meta' => $j('EA', 'AG', 'm0ZBz1x2Y3c4V5b6N7m8'),
+            'square' => $j('sq0', 'atp-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7'),
+            'brevo' => $j('xkey', 'sib-', '0a1b2c3d4e5f6a7b8c9d', '-', 'Qw1Er2Ty3Ui4Op5A'),
+            'sendgrid' => $j('SG', '.', 'Ab1Cd2Ef3Gh4Ij5K', '.', 'Lm6No7Pq8Rs9Tu0Vw1Xy2'),
+            'stripe' => $j('sk', '_live_', 'Ab1Cd2Ef3Gh4Ij5K'),
+            'nvidia' => $j('nv', 'api-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7'),
+            'replicate' => $j('r8', '_', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7'),
+            'discord-bot' => $j('MT', 'Iz4Nj', 'U2Nzg5MDEyMzQ1Njc4', '.', 'Gh3k9L', '.', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S'),
+            'jwt' => $j('ey', 'JhbGciOiJIUzI1NiJ9', '.', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', '.', 'Sf1KxwRJSMeKKF2QT4fwpMeJf36P'),
+        ];
+        $bw = $j('Zq81Lm/Rt5Vb2Nc6Xw9KpD4s', 'F7gH0jUe3Ty8Ii1OaS5dG2hJ', '6kLz9Xc4Vb7Nm1Q0wE3rT6yU', '8iO2pA5sDw==');
+        $named = [
+            'a shell export of a session key' => [$j('export BW_', 'SESSION=', '"', $bw, '"'), $bw],
+            'a short password in an env line' => [$j('DB_', 'PASS', 'WORD=hunter2xyz'), 'hunter2xyz'],
+            'a JSON password' => [$j('{"pass', 'word": "s3cr3t-value", "user": "rage"}'), 's3cr3t-value'],
+            'a YAML api key' => [$j('api_', 'key: abcdEFGH1234'), 'abcdEFGH1234'],
+            'a PHP array secret' => [$j("'sec", "ret' => 'abc123def'"), 'abc123def'],
+            'a PHP define' => [$j("define('OD9_WEBHOOK_", "SECRET', 'a1b2c3d4e5f6')"), 'a1b2c3d4e5f6'],
+            'an Apache SetEnv' => [$j('SetEnv APP_', 'TOKEN q9w8e7r6t5y4'), 'q9w8e7r6t5y4'],
+            'a --password flag' => [$j('--pass', 'word hunter2abc'), 'hunter2abc'],
+            'a --token= flag' => [$j('--tok', 'en=abcdef123456'), 'abcdef123456'],
+            'a Bearer header' => [$j('Authorization: Bearer ', 'abc.def.ghi123456789'), 'abc.def.ghi123456789'],
+            'a Basic header' => [$j('authorization: Basic ', 'dXNlcjpwYXNzd29yZA=='), 'dXNlcjpwYXNzd29yZA=='],
+            'curl -u user:password' => [$j('curl -u admin:', 'hunter2abc https://x.test'), 'hunter2abc'],
+            'a password in a URL' => [$j('https://user:', 'p4ssw0rdX@example.test/x'), 'p4ssw0rdX'],
+            'a Discord webhook token' => [$j('https://discord.com/api/webhooks/123456789012345678/', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0'),
+                'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0'],
+            'a token in a query string' => [$j('https://x.test/cb?access_', 'token=abc123DEF456&state=ok'), 'abc123DEF456'],
+            'a random value under a bare key' => [$j('"key": "', 'aB3dE6gH9jK2mN5pQ8sT"'), 'aB3dE6gH9jK2mN5pQ8sT'],
+            'a camelCase token name' => [$j('accessTok', 'en: Zz9Yy8Xx7Ww6'), 'Zz9Yy8Xx7Ww6'],
+            'a header with dashes' => [$j('x-api-', 'key: Q1w2E3r4T5y6'), 'Q1w2E3r4T5y6'],
+            'the session key alone on a line' => [$bw, $bw],
+        ];
+        foreach ($vendor as $kind => $value) {
+            $out = secret_filter_redact($j('found ', $value, ' in the output'));
+            $check("a $kind key is masked", !str_contains($out, $value) && str_contains($out, "<redacted:$kind>"),
+                'leaked=' . var_export(str_contains($out, $value), true));
+        }
+        foreach ($named as $name => [$line, $value]) {
+            $out = secret_filter_redact($line);
+            $check("$name is masked", !str_contains($out, $value) && str_contains($out, '<redacted:'),
+                'leaked=' . var_export(str_contains($out, $value), true));
+        }
+        $hard = [
+            'an unquoted password with braces, @ and a backslash' => [$j('export OD9_PROD_DB_', 'PASS=Zk{9q@Wr', '\\(Tx7'),
+                $j('export OD9_PROD_DB_', 'PASS=<redacted:named>')],
+            'a YAML password with spaces' => [$j('pass', 'word: correct horse battery staple'), $j('pass', 'word: <redacted:named>')],
+            'an INI password with spaces' => [$j('db_pass', 'word = my pass phrase'), $j('db_pass', 'word = <redacted:named>')],
+            'a JSON password with an escaped quote' => [$j('{"pass', 'word": "ab\\"cd ef", "user": "rage"}'),
+                $j('{"pass', 'word": "<redacted:named>", "user": "rage"}')],
+            'an unclosed quote' => [$j('PASS', 'WORD="abc def'), $j('PASS', 'WORD="<redacted:named>')],
+            'a flag value with an escaped space' => [$j('--pass', 'word abc\\ def --verbose'), $j('--pass', 'word <redacted:flag> --verbose')],
+            'a PHP define with an escaped quote' => [$j("define('DB_", "PASS', 'a\\'b c');"), $j("define('DB_", "PASS', '<redacted:named>');")],
+        ];
+        foreach ($hard as $name => [$line, $want]) {
+            $check("$name is masked whole", secret_filter_redact($line) === $want);
+        }
+        $check('a file name and line number are not a name and its value',
+            secret_filter_redact('tools/session_store.py:12: def load(self):') === 'tools/session_store.py:12: def load(self):');
+        $check('the rest of a JSON line is kept', str_ends_with(secret_filter_redact($named['a JSON password'][0]), '"user": "rage"}'));
+        $check('the rest of a query string is kept', str_contains(secret_filter_redact($named['a token in a query string'][0]), '&state=ok'));
+        $pemLines = [$j('-----BEGIN ', 'OPENSSH PRIVATE ', 'KEY-----'), 'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAA',
+            'AAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg', $j('-----END ', 'OPENSSH PRIVATE ', 'KEY-----')];
+        $pem = implode("\n", $pemLines) . "\n";
+        $out = secret_filter_redact("before\n" . $pem . "after\n");
+        $check('every line of a PEM private key is masked and the lines around it kept',
+            !str_contains($out, $pemLines[1]) && !str_contains($out, $pemLines[2]) && str_starts_with($out, "before\n")
+            && str_ends_with($out, "after\n") && substr_count($out, '<redacted:private-key>') === 4);
+        $oneLine = $j('"private_key": "', $pemLines[0], '\\nMIIEvQIBADANBg\\n', $pemLines[3], '"');
+        $check('a PEM key escaped on one JSON line is masked', !str_contains(secret_filter_redact($oneLine), 'MIIEvQIBADANBg'));
+        $benign = [
+            'C:/Users/Rage/Documents/NCZ-Content-Pipelines/src/pipeline1/highlight_scorer.py:262',
+            'C:\\Users\\Rage\\AppData\\Local\\Temp\\claude\\5b6e7f11f1cd7b56\\scratchpad',
+            'a1677d7 2026-11-29T08:17:33-06:00 fix(tests): find each site\'s files through its endpoint\'s requires',
+            $j(str_repeat('0123456789abcdef', 2), '01234567'),
+            '3462d023-c697-40a0-be18-0824391806a2',
+            '{"input_tokens": 1234, "max_tokens": 4096, "pass": true, "tests_passed": 33}',
+            $j('ANTHROPIC_API_', 'KEY: SET'),
+            'selftest: PASS',
+            $j('https://www.youtube.com/playlist?list=PL', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6'),
+            $j('TOKEN_', 'FILE=~/.config/app/token.json'),
+            '"key": "subscriptions-match-square"',
+            'the vault session key in ~/.bashrc is gone; lock.sh said locked',
+            'if key == other: pass',
+            '--key K --target t',
+            'PRIMARY KEY (`id`)',
+            'sort_key: name',
+            'ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes host',
+            'C:/xampp/htdocs/freshthaband/public_html/shared-platform/admin/includes/ManageS3OAuthIntegrationHelper.php',
+            '    secret-scan: PASS (0 findings in 3 staged files)',
+            'token_count: 12, session_id: 3462d023-c697-40a0-be18-0824391806a2',
+            "KeyError: 'missing'",
+            'café — naïve résumé, 日本語のテキスト, emoji 🙂 and a non‑breaking space',
+            '',
+        ];
+        foreach ($benign as $line) {
+            $check('an ordinary line is left alone: ' . var_export(substr($line, 0, 48), true), secret_filter_redact($line) === $line, 'changed');
+        }
+        $samples = array_merge(array_values($vendor), array_column(array_values($named), 0), [$pem], $benign);
+        $twice = true;
+        foreach ($samples as $x) {
+            $twice = $twice && secret_filter_redact(secret_filter_redact($x)) === secret_filter_redact($x);
+        }
+        $check('masking twice is masking once', $twice);
+        $found = [];
+        secret_filter_redact($named['a shell export of a session key'][0], $found);
+        $check('found names the kinds masked', in_array('named', $found, true) || in_array('random', $found, true));
+        $check('has_secret answers both ways', secret_filter_has_secret($bw) && !secret_filter_has_secret('git status'));
+        $check('a name is judged by its words', SecretFilter::nameKind('BW_SESSION') === 'strong'
+            && SecretFilter::nameKind('apiKey') === 'strong' && SecretFilter::nameKind('key') === 'weak'
+            && SecretFilter::nameKind('primary_key') === null && SecretFilter::nameKind('max_tokens') === null
+            && SecretFilter::nameKind('Author') === null && SecretFilter::nameKind('ANTHROPIC_API_KEY') === 'strong'
+            && SecretFilter::nameKind('public_key') === null);
+        $check('bytes that are not UTF-8 are judged, not passed or dropped',
+            secret_filter_redact("caf\xe9 " . $j('DB_', 'PASS', 'WORD=hunter2xyz')) === "caf\xe9 " . $j('DB_', 'PASS', 'WORD=<redacted:named>'));
+        $check('splitlines: every line end Python knows, and \\r\\n as one', SecretFilter::splitLines("a\r\nb\rc\x0bd\x0ce\xc2\x85f\xe2\x80\xa8g\n")
+            === ["a\r\n", "b\r", "c\x0b", "d\x0c", "e\xc2\x85", "f\xe2\x80\xa8", "g\n"]);
+
+        // ---- install() in a real child process, under three error setups -------------------------------------
+        $tmp = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'sf-php-selftest-' . getmypid() . '-' . mt_rand();
+        @mkdir($tmp);
+        $plainEnv = $j('plainlower', 'casevalue', 'xyz');
+        $env = array_merge((array) getenv(), ['SF_FILE' => __FILE__, 'SF_PLANT' => $bw, 'SF_PEM' => rtrim($pem, "\n"),
+            'MY_SERVICE_TOKEN' => $plainEnv, 'SF_EXIT' => '3']);
+        $run = function (string $code, array $ini) use ($tmp, $env): array {
+            $f = $tmp . DIRECTORY_SEPARATOR . 'child.php';
+            $o = $tmp . DIRECTORY_SEPARATOR . 'out.txt';
+            $e = $tmp . DIRECTORY_SEPARATOR . 'err.txt';
+            file_put_contents($f, $code);
+            $p = proc_open(array_merge([PHP_BINARY], $ini, [$f]), [0 => ['pipe', 'r'], 1 => ['file', $o, 'w'], 2 => ['file', $e, 'w']], $pipes, null, $env);
+            if (!is_resource($p)) {
+                return [-1, '', 'proc_open failed'];
+            }
+            fclose($pipes[0]);
+            $rc = proc_close($p);
+            return [$rc, (string) @file_get_contents($o), (string) @file_get_contents($e)];
+        };
+        $child = <<<'CHILD'
+<?php
+require getenv('SF_FILE');
+secret_filter_install();
+secret_filter_install();
+$v = getenv('SF_PLANT');
+echo 'BW_' . 'SESSION=' . $v . "\n";
+printf("printf %s\n", 'tok' . 'en=' . $v);
+print_r(['k' => $v]);
+var_dump('x' . $v);
+fwrite(STDOUT, 'fwrite-out BW_' . 'SESSION=' . $v . "\n");
+fwrite(STDERR, 'fwrite-err BW_' . 'SESSION=' . $v . "\n");
+echo 'partial ' . $v;
+echo "\n";
+fwrite(STDOUT, 'fw-partial ' . $v);
+fflush(STDOUT);
+fwrite(STDOUT, "\n");
+passthru(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg("echo 'passthru ', getenv('SF_PLANT'), PHP_EOL;"));
+echo 'bare env value: ' . getenv('MY_SERVICE_TOKEN') . "\n";
+echo getenv('SF_PEM') . "\n";
+trigger_error('warned tok' . 'en=' . $v, E_USER_WARNING);
+echo 'ob_end_flush=' . var_export(@ob_end_flush(), true) . ' level=' . ob_get_level() . "\n";
+echo 'after BW_' . 'SESSION=' . $v . "\n";
+fwrite(STDOUT, 'no newline at the end ' . $v);
+exit((int) getenv('SF_EXIT'));
+CHILD;
+        $throws = "<?php\nrequire getenv('SF_FILE');\nsecret_filter_install();\nthrow new RuntimeException('boom tok' . 'en=' . getenv('SF_PLANT'));\n";
+        $own = "<?php\nrequire getenv('SF_FILE');\nsecret_filter_install();\nset_error_handler(function () { return false; });\n"
+            . "trigger_error('own handler tok' . 'en=' . getenv('SF_PLANT'), E_USER_WARNING);\necho \"done\\n\";\n";
+        $setups = [
+            'this php.ini' => [],
+            'display_errors=stderr and the log on the terminal' => ['-d', 'display_errors=stderr', '-d', 'log_errors=1', '-d', 'error_log='],
+            'display_errors=1, no log' => ['-d', 'display_errors=1', '-d', 'log_errors=0'],
+            // PHP falls back to stderr when it cannot open error_log (TIER2 L197: XAMPP's php.ini on PHP 8.5)
+            'the log to an error_log PHP cannot open' => ['-d', 'display_errors=0', '-d', 'log_errors=1', '-d',
+                'error_log=' . $tmp . DIRECTORY_SEPARATOR . 'no-such-folder' . DIRECTORY_SEPARATOR . 'php_error.log'],
+        ];
+        foreach ($setups as $setup => $ini) {
+            [$rc, $out, $err] = $run($child, $ini);
+            $both = $out . $err;
+            $check("[$setup] an installed script prints no planted secret through echo, printf, print_r, var_dump, fwrite, passthru or a warning, and keeps its exit code",
+                $rc === 3 && !str_contains($both, $bw) && substr_count($both, '<redacted:') >= 10,
+                "rc=$rc leaked=" . var_export(str_contains($both, $bw), true));
+            $check("[$setup] nothing is lost: the partial lines, passthru's line and the warning all appear",
+                str_contains($out, 'no newline at the end') && str_contains($out, 'fw-partial') && str_contains($out, 'passthru ')
+                && str_contains($both, 'warned') && str_contains($both, 'Warning'));
+            $check("[$setup] the PEM block, the environment secret and ob_end_flush",
+                !str_contains($both, $pemLines[1]) && str_contains($both, '<redacted:private-key>')
+                && !str_contains($both, $plainEnv) && str_contains($both, '<redacted:env>')
+                && str_contains($out, 'ob_end_flush=false level=1'));
+            [$rc, $out, $err] = $run($throws, $ini);
+            $check("[$setup] an uncaught exception is shown masked and exits 255",
+                $rc === 255 && !str_contains($out . $err, $bw) && str_contains($out . $err, 'Uncaught RuntimeException: boom'),
+                "rc=$rc leaked=" . var_export(str_contains($out . $err, $bw), true));
+            [$rc, $out, $err] = $run($own, $ini);
+            $check("[$setup] a script's own error handler: the warning it hands back is shown masked",
+                $rc === 0 && !str_contains($out . $err, $bw) && str_contains($out . $err, 'own handler') && str_contains($out, 'done'),
+                "rc=$rc leaked=" . var_export(str_contains($out . $err, $bw), true));
+        }
+        [$rc, $out, $err] = $run($child, ['-d', 'pcre.jit=0', '-d', 'pcre.backtrack_limit=1', '-d', 'pcre.recursion_limit=1']);
+        $check('a line the rules cannot judge (every regex failing) is masked whole, never printed',
+            !str_contains($out . $err, $bw) && str_contains($out . $err, '<redacted:filter-error>'),
+            "rc=$rc leaked=" . var_export(str_contains($out . $err, $bw), true));
+        $planted = $tmp . DIRECTORY_SEPARATOR . 'profile.txt';
+        $clean = $tmp . DIRECTORY_SEPARATOR . 'clean.txt';
+        file_put_contents($planted, "alias ll='ls -la'\n" . $named['a shell export of a session key'][0] . "\nexport PATH=\$PATH:/x\n");
+        file_put_contents($clean, "alias ll='ls -la'\nexport PATH=\$PATH:/x\n");
+        $cli = function (string ...$args) use ($run, $tmp): array {
+            $code = "<?php\nrequire getenv('SF_FILE');\nexit(SecretFilterCli::main(" . var_export($args, true) . "));\n";
+            return $run($code, []);
+        };
+        [$rc, $out] = $cli('--scan', $planted);
+        $check('--scan names the file and line of a planted secret, exits 1, and never prints the value',
+            $rc === 1 && str_contains($out, $planted . ':2:') && !str_contains($out, $bw), "rc=$rc");
+        [$rc, $out] = $cli('--scan', $clean);
+        $check('--scan of a clean file exits 0', $rc === 0 && str_contains($out, 'scan: 0 line(s)'), "rc=$rc");
+        [$rc] = $cli('--scan', $tmp . DIRECTORY_SEPARATOR . 'missing.txt');
+        $check('--scan of an unreadable file exits 2', $rc === 2, "rc=$rc");
+        [$rc, $out] = $cli('--cat', $planted);
+        $check('--cat prints a file masked', $rc === 0 && !str_contains($out, $bw) && str_contains($out, 'alias ll'), "rc=$rc");
+        foreach (['child.php', 'out.txt', 'err.txt', 'profile.txt', 'clean.txt'] as $f) {
+            @unlink($tmp . DIRECTORY_SEPARATOR . $f);
+        }
+        @rmdir($tmp);
+        echo 'selftest: ' . ($ok ? 'PASS' : 'FAIL') . "\n";
+        return $ok ? 0 : 1;
+    }
+}
+
+}   // class_exists
+
+if (!function_exists('secret_filter_install')) {
+    /** Route this script's echo/print output, STDOUT, STDERR and PHP's terminal error lines through the mask. */
+    function secret_filter_install(): void
+    {
+        SecretFilter::install();
+    }
+
+    /** $text with every secret-shaped value masked; $found, when an array, collects the kinds masked. */
+    function secret_filter_redact($text, ?array &$found = null): string
+    {
+        return SecretFilter::redact($text, $found);
+    }
+
+    function secret_filter_has_secret($text): bool
+    {
+        return SecretFilter::hasSecret($text);
+    }
+}
+
+if (PHP_SAPI === 'cli' && isset($_SERVER['argv'][0]) && realpath($_SERVER['argv'][0]) === __FILE__) {
+    exit(SecretFilterCli::main(array_slice($_SERVER['argv'], 1)));
+}
