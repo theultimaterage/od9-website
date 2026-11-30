@@ -43,6 +43,11 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
     fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
 })();
 
+// One run at a time (TIER2 L207): two runs that overlap select the same due step and mail it twice. Taken
+// before the database loads; a run that finds it held exits here (includes/drip_run_lock.php says how).
+require_once __DIR__ . '/../../includes/drip_run_lock.php';
+od9_drip_run_lock('sender');
+
 require_once __DIR__ . '/../../config/database.php';
 
 // Unified mailer — Brevo SMTP (port 2525) on prod, Mailtrap sandbox locally.

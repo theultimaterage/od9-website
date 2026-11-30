@@ -49,6 +49,11 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
     fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
 })();
 
+// One run at a time (TIER2 L207): the SELECT-then-INSERT guard above is not atomic, so two runs that overlap
+// can enrol one event twice. Taken before the database loads (includes/drip_run_lock.php says how).
+require_once __DIR__ . '/../../includes/drip_run_lock.php';
+od9_drip_run_lock('event_processor');
+
 require_once __DIR__ . '/../../config/database.php';
 
 const MAX_PER_RUN = 200;

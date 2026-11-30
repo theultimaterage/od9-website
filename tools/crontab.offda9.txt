@@ -1,21 +1,23 @@
-# OD9 drip. Neither script had ever been scheduled: offda9's crontab was EMPTY,
-# and the only drip line anywhere in the fleet sat commented out in
-# crontab.freshthaplatform.txt pointing at a different script in the engine.
+# offda9's own crontab: NO jobs, on purpose (TIER2 L207, 2026-11-30). Installed on the box as offda9 with
+# `crontab tools/crontab.offda9.txt`, so `crontab -l` there shows this note.
 #
-# Verified before scheduling: od9_drip_enrollments holds 0 rows and od9_drip_log
-# 0 rows, so these start against an empty queue and mail nobody until someone
-# enrols. That check mattered - a five-minute cron pointed at a stale queue would
-# have mailed every overdue step at once, to real people.
+# od9's drip, api/drip/sender.php and api/drip/event_processor.php, runs every five minutes from the bot box's
+# crontab (ultimaterage, `sudo -u offda9 /opt/cpanel/ea-php82/...`, the bot repo's scripts/crontab.txt, since bot
+# f405317 of 2026-05-01). Each run writes OK or FAIL to /home/ultimaterage/od9-discord-bot/health/
+# drip_sender.heartbeat and drip_event_processor.heartbeat, and the bot's cogs/pipeline_monitor.py alerts when
+# one goes stale (15 min) or fails. offda9's other jobs run from there too (the weekly LoveLogic sender, the
+# SoundCloud fetch).
 #
-# sender.php is the SENDER, chosen against the LIVE SCHEMA rather than by which
-# file had been edited most recently. api/drip/processor.php is a second
-# implementation of the same job and is deliberately NOT scheduled: its query
-# references four columns that do not exist (e.id, e.sequence_id, s.id, st.id -
-# the real names are enrollment_id, sequence_name, sequence_id, step_id), so it
-# fails on its first statement every run. It was scheduled here briefly on
-# 2026-09-01 and logged exactly that. Retiring it is a repo decision, not a
-# crontab one.
-*/5 * * * * /opt/cpanel/ea-php85/root/usr/bin/php /home/offda9/public_html/api/drip/sender.php >> /home/offda9/logs/drip-sender.log 2>&1
-
-# Enrollment creation from webhook events - distinct job, no overlap with the sender.
-*/5 * * * * /opt/cpanel/ea-php85/root/usr/bin/php /home/offda9/public_html/api/drip/event_processor.php >> /home/offda9/logs/drip-event-processor.log 2>&1
+# From 2026-09-01 (od9 62bccbe, which believed the drip had never run) to 2026-11-30 this file ALSO scheduled
+# both scripts, at the same minute, with no lock in either, so two runs could select the same due step and mail
+# a person twice. od9_drip_log held 0 rows and od9_drip_enrollments 0 when that was found: nobody had been.
+# Both scripts now take a lock before they load the database (includes/drip_run_lock.php, proved by
+# tests/test_drip_run_lock.php), and the two lines are gone from here and from the box, which leaves the drip
+# one scheduler, the watched one.
+#
+# Before adding a job here, run `crontab -l` as ultimaterage on the box and grep for the script, so that one
+# script is never scheduled from two places again.
+#
+# Kept from 2026-09-01: sender.php is the drip's SENDER, chosen against the live schema; api/drip/processor.php,
+# a second implementation of the same job whose query named four columns that do not exist, was retired
+# (.claude/cron-contract-lint-config.json says how).
