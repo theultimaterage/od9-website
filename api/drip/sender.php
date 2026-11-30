@@ -63,6 +63,9 @@ require_once $_layoutLib;
 // Chapter macros ({{ch:ID}} -> "Ch.3") resolve from data/manifesto-map.json at send
 // time, so a renumber of the book is a registry sync, not an edit to the fragments.
 require_once dirname($_layoutLib) . '/chapter_macros.php';
+// Who may still be mailed, a template's own subject and preheader, the refusal of a leftover {{token}}, and
+// personalize() (TIER2 L211; includes/drip_welcome.php says why).
+require_once __DIR__ . '/../../includes/drip_welcome.php';
 
 const FROM_EMAIL = 'noreply@offda9.com';
 const FROM_NAME  = 'The OD9 Movement';
@@ -75,7 +78,7 @@ $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
 $rows = $pdo->query(
     "SELECT en.enrollment_id, en.discord_user_id, en.email, en.sequence_name, en.current_step,
-            es.first_name
+            es.first_name, es.id AS signup_id, es.status AS signup_status, es.email_opt_in AS signup_opt_in
      FROM od9_drip_enrollments en
      LEFT JOIN email_signups es ON es.email = en.email
      WHERE en.status = 'active'
@@ -96,6 +99,15 @@ $sent = 0; $failed = 0; $completed = 0;
 foreach ($rows as $en) {
     $enrId = (int)$en['enrollment_id'];
     try {
+        // An address that unsubscribed gets nothing more, and its enrolment closes: unsubscribe.php marks only the
+        // signup (TIER2 L211).
+        if (od9_drip_signup_blocks($en)) {
+            $u = $pdo->prepare("UPDATE od9_drip_enrollments SET status = 'unsubscribed', next_send_at = NULL WHERE enrollment_id = ?");
+            $u->execute([$enrId]);
+            echo "  enrollment $enrId: closed, its address has unsubscribed; nothing sent\n";
+            continue;
+        }
+
         // Look up the current step
         $st = $pdo->prepare(
             "SELECT st.step_id, st.template_name, st.subject, st.delay_hours,
@@ -131,7 +143,19 @@ foreach ($rows as $en) {
         // Each template is now an inner-content fragment; the shared layout
         // supplies the head/logo/footer. personalize() then resolves tokens in
         // both the fragment and the layout footer ({{username}}, {{EMAIL}}, ...).
-        $fragment = file_get_contents($templatePath);
+        $raw = file_get_contents($templatePath);
+        if ($raw === false) {
+            logSendAttempt($pdo, $en, $step, 'failed', "template unreadable: {$step['template_name']}.html");
+            $failed++;
+            echo "  enrollment $enrId: FAIL - template unreadable ({$step['template_name']}.html)\n";
+            continue;
+        }
+        // A template may carry its own subject and preheader in its leading comments (TIER2 L211): the words a
+        // subscriber sees ship with the deploy. The step's subject in the database is the fallback, and the log
+        // records the subject actually sent.
+        $parts = od9_drip_template_parts($raw);
+        $fragment = $parts['body'];
+        $step['subject'] = $parts['subject'] ?? $step['subject'];
         // A chapter macro naming no chapter must never reach a subscriber: this
         // send fails and is logged like a missing template; the enrollment waits.
         $unknownIds = [];
@@ -143,7 +167,17 @@ foreach ($rows as $en) {
             echo "  enrollment $enrId: FAIL - $why\n";
             continue;
         }
-        $html = personalize(od9_email_layout($fragment, ['title' => $step['subject']]), $en);
+        $html = od9_drip_render($fragment, $step['subject'], $parts['preheader'], $en);
+        // A token left in the mail is never sent (welcome-day3 once carried {{chapter:ch1}}, which nothing
+        // resolves): the send fails and is logged like a missing template; the enrolment waits.
+        $left = od9_drip_leftover_tokens($html);
+        if ($left) {
+            $why = "unresolved token(s) in {$step['template_name']}.html: {{" . implode('}}, {{', $left) . '}}';
+            logSendAttempt($pdo, $en, $step, 'failed', $why);
+            $failed++;
+            echo "  enrollment $enrId: FAIL - $why\n";
+            continue;
+        }
 
         // Send via the unified Brevo-signed mailer.
         $unsub = '<https://offda9.com/unsubscribe.php?email=' . rawurlencode($en['email'])
@@ -198,27 +232,7 @@ echo "[drip_sender] done: sent=$sent failed=$failed completed=$completed\n";
 // Helpers
 // ============================================================
 
-function personalize(string $html, array $en): string {
-    // Greet by real first name (from email_signups via the sender's JOIN), with a
-    // friendly fallback — NEVER the email-prefix, which reads robotic/spammy.
-    $first = trim((string)($en['first_name'] ?? ''));
-    $name = $first !== '' ? $first : 'Friend';
-    $unsubUrl = 'https://offda9.com/unsubscribe.php?email=' . urlencode($en['email']);
-    return str_replace(
-        ['{{username}}', '{{first_name}}', '{{FIRST_NAME}}', '{{NAME}}', '{{email}}', '{{EMAIL}}', '{{unsubscribe_url}}', '{{UNSUBSCRIBE_URL}}'],
-        [
-            htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            htmlspecialchars($en['email'], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            htmlspecialchars($en['email'], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            $unsubUrl,
-            $unsubUrl,
-        ],
-        $html
-    );
-}
+// personalize() moved to includes/drip_welcome.php as od9_drip_personalize() (TIER2 L211), unchanged.
 
 function logSendAttempt(PDO $pdo, array $en, array $step, string $status, ?string $err): void {
     try {

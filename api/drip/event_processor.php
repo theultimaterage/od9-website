@@ -55,11 +55,29 @@ require_once __DIR__ . '/../../includes/drip_run_lock.php';
 od9_drip_run_lock('event_processor');
 
 require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/drip_welcome.php';
 
 const MAX_PER_RUN = 200;
 
 $pdo = getDatabaseConnection();
 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+// Confirmed e-mail signups start the welcome series (TIER2 L211; includes/drip_welcome.php says why). It runs before
+// the webhook rows, whose empty case exits early; a failure here is printed and makes this run exit 1, so the bot's
+// heartbeat for this job reads FAIL and its pipeline_monitor says so.
+$exitCode = 0;
+try {
+    $welcome = od9_drip_enroll_confirmed_signups($pdo);
+    if ($welcome['enrolled']) {
+        echo "[event_processor] welcome: enrolled " . count($welcome['enrolled']) . " confirmed signup(s), signup ids "
+            . implode(', ', $welcome['enrolled']) . "\n";
+    } elseif ($welcome['note'] !== null) {
+        echo "[event_processor] welcome: " . $welcome['note'] . "\n";
+    }
+} catch (Throwable $e) {
+    $exitCode = 1;
+    echo "[event_processor] welcome: ERROR " . $e->getMessage() . "\n";
+}
 
 $rows = $pdo->query(
     "SELECT webhook_id, event_type, discord_user_id, payload
@@ -71,7 +89,7 @@ $rows = $pdo->query(
 
 if (!$rows) {
     echo "[event_processor] no unprocessed webhook rows\n";
-    exit(0);
+    exit($exitCode);
 }
 
 echo "[event_processor] processing " . count($rows) . " webhook row(s)\n";
@@ -161,6 +179,7 @@ foreach ($rows as $row) {
 }
 
 echo "[event_processor] done: enrolled=$enrolled skipped=$skipped errored=$errored\n";
+exit($exitCode);
 
 // ============================================================
 // Helpers
