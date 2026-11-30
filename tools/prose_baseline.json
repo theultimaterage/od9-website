@@ -1,7 +1,7 @@
 {
  "_doc": "Shrink-only baseline for tools/prose_check.py --check: a unit may not carry more prose refusals than recorded here, and a unit this file never saw must carry none. Rewrite the copy, then run --baseline to record the smaller number; never raise one by hand.",
  "profile": "announce",
- "written": "2026-11-07",
+ "written": "2026-11-30",
  "units": {
   "about.php": {
    "kind": "page",
@@ -420,10 +420,8 @@
   },
   "email-templates/welcome-day0.html": {
    "kind": "email",
-   "refusals": 1,
-   "codes": {
-    "TIE": 1
-   }
+   "refusals": 0,
+   "codes": {}
   },
   "email-templates/welcome-day1.html": {
    "kind": "email",
@@ -432,32 +430,23 @@
   },
   "email-templates/welcome-day10.html": {
    "kind": "email",
-   "refusals": 1,
-   "codes": {
-    "TIE": 1
-   }
+   "refusals": 0,
+   "codes": {}
   },
   "email-templates/welcome-day12.html": {
    "kind": "email",
-   "refusals": 2,
-   "codes": {
-    "TIE": 2
-   }
+   "refusals": 0,
+   "codes": {}
   },
   "email-templates/welcome-day14.html": {
    "kind": "email",
-   "refusals": 2,
-   "codes": {
-    "RHYTHM": 1,
-    "OPENERS": 1
-   }
+   "refusals": 0,
+   "codes": {}
   },
   "email-templates/welcome-day3.html": {
    "kind": "email",
-   "refusals": 1,
-   "codes": {
-    "TIE": 1
-   }
+   "refusals": 0,
+   "codes": {}
   },
   "email-templates/welcome-day5.html": {
    "kind": "email",
