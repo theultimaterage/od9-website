@@ -229,8 +229,21 @@ RewriteRule ^epk/?$ https://od9.freshthaplatform.com/epk [R=302,L]
 # a directive Apache does not know is a 500 for every page. If the module were
 # ever missing the rule would be absent instead, and the sweep says so that day.
 # Proven on local Apache by tests/check_origin_refusals.py at every deploy.
+#
+# A folder named logs, at any depth (TIER2 L150, 2026-12-01). public_html/logs on
+# production held the retired form guard's form-guard.jsonl (visitors' addresses
+# and user agents since 2026-10-02), contact-form.jsonl and oauth-flow.log, and
+# only Cloudflare's edge refused it: no rule here did, and the deploy leaves logs/
+# out, so no folder .htaccess ever ships there. Nothing this site serves sits in a
+# folder named logs (git ls-files, 2026-12-01), so the rule refuses the segment
+# itself, unanchored like the rule above: local Apache serves this checkout at
+# /od9/ and production at /, and an anchored ^/logs/ would hold on one of them
+# only. A folder whose name merely contains it (blogs/, logsheet/) is still
+# served. /logs/zz-no-such-file.jsonl exists nowhere, so the fleet sweep asks the
+# origin for it every day (origin_must_refuse) and only this rule can make it 403.
 <IfModule mod_alias.c>
     RedirectMatch 403 "/\.(?!well-known/)[^/]+/"
+    RedirectMatch 403 "/logs/"
 </IfModule>
 
 # Backup and editor droppings, matched by SHAPE not by name.
