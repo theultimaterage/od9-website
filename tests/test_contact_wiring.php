@@ -38,6 +38,8 @@ ok(preg_match('/od9_form_caller\(\s*\[\s*OD9_FORM_CALLER_CONTACT\s*\]/', $code) 
 ok(preg_match($rawMail, (string) $code) === 0, 'the handler never calls mail() itself');
 ok(strpos($code, 'od9_mail_route(') !== false, 'the handler logs the route the message took');
 ok(strpos($code, 'contact-form.jsonl') !== false, 'every outcome is written to logs/contact-form.jsonl');
+ok(strpos($code, '$file = (od9_account_home(__DIR__) ?? __DIR__) . \'/logs/contact-form.jsonl\';') !== false,
+    'on the server the contact log is the account\'s logs/, outside the docroot (TIER2 L150); here the checkout\'s logs/');
 
 preg_match_all('/error=([a-z_]+)/', $code, $m);
 $codes = array_values(array_unique($m[1]));

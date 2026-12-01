@@ -11,8 +11,10 @@
  * Brevo, which accepted and dropped every notice from 2026-06-16 to 2026-10-02
  * (236 of them) while this handler reported success.
  *
- * Every outcome is one line in logs/contact-form.jsonl (no name, no address, no
- * message). The daily form canary on the bot (crons/contact_form_canary.py) posts
+ * Every outcome is one line in contact-form.jsonl (no name, no address, no
+ * message): /home/<account>/logs/ on the server, outside the docroot since
+ * 2026-12-01 (TIER2 L150: public_html/logs was refused only by Cloudflare's
+ * edge), the checkout's logs/ here. The daily form canary on the bot (crons/contact_form_canary.py) posts
  * through this handler like a browser and checks that the message reached the
  * mailbox with a clean From and Reply-To. It signs its post (od9_form_caller(), caller
  * contact-canary), which skips Cloudflare's question and nothing else: a script-driven
@@ -34,11 +36,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
 
 require_once __DIR__ . '/includes/od9_form_guard.php';
 
-/** One line per outcome in logs/contact-form.jsonl. Never throws; a failed write is logged with its cause. */
+/** One line per outcome in contact-form.jsonl, outside the docroot on the server. Never throws; a failed write is logged with its cause. */
 function od9_contact_log(string $outcome, array $extra = []): void
 {
     $line = json_encode(['ts' => gmdate('Y-m-d\TH:i:s\Z'), 'outcome' => $outcome] + $extra, JSON_UNESCAPED_SLASHES);
-    $file = __DIR__ . '/logs/contact-form.jsonl';
+    $file = (od9_account_home(__DIR__) ?? __DIR__) . '/logs/contact-form.jsonl';   // od9_account_home(): session_store.php, via the guard
     error_clear_last();
     // silent-failure:ignore — checked below, and logged with its cause
     if ($line === false || @file_put_contents($file, $line . PHP_EOL, FILE_APPEND | LOCK_EX) === false) {
