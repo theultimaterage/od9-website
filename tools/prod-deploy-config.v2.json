@@ -670,7 +670,9 @@
       "public_html/ncz-media/*.jpg"
     ],
     "_exclude_note": "Large out-of-band media and runtime dirs are omitted from the pre-deploy tar to keep it small and fast. They are also never written by the deploy (excluded from the mapping, and rsync runs without --delete), so nothing that changes goes un-backed-up.",
-    "retention_days": 30
+    "retention_days": 30,
+    "keep_newest": 2,
+    "_keep_newest_note": "2026-12-01 (TIER2 L218): the 30-day age rule alone kept 15 tars of about 0.9 GB each and the shared disk read 91%; the engine now also keeps only the newest N per prefix (prod-deploy phase_prune)."
   },
   "log": {
     "path": "tools/deploy-log.jsonl",
