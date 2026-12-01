@@ -28,8 +28,11 @@ declare(strict_types=1);
  * trusted). Set OD9_PLATFORM_EMAIL_RESOLVE='' to force the public edge instead.
  *
  * Self-access (per ops standard): every call appends a line to
- * logs/platform_email.jsonl (no secrets, no full body) so a failure is greppable
- * without relaying anything.
+ * platform_email.jsonl (no secrets, no full body) so a failure is greppable
+ * without relaying anything: /home/<account>/logs/ on the server, outside the
+ * docroot since 2026-12-01 (TIER2 L150: public_html/logs was refused only by
+ * Cloudflare's edge), the checkout's logs/ here. Prover:
+ * tests/test_platform_mail_log.php.
  *
  * Secret resolution order: getenv('OD9_SYNC_WEBHOOK_SECRET'), then a
  * OD9_SYNC_WEBHOOK_SECRET constant from config/platform.config.php (gitignored,
@@ -42,17 +45,29 @@ if (is_file($_od9_plat_cfg)) {
     require_once $_od9_plat_cfg;
 }
 
+require_once __DIR__ . '/session_store.php';   // od9_account_home()
+
+if (!function_exists('od9_platform_email_log_file')) {
+    /** /home/<account>/logs/platform_email.jsonl on the server; the checkout's logs/ here. $here stands in for this folder in tests. */
+    function od9_platform_email_log_file(?string $here = null): string
+    {
+        $here = str_replace('\\', '/', $here ?? __DIR__);
+        return (od9_account_home($here) ?? dirname($here)) . '/logs/platform_email.jsonl';
+    }
+}
+
 if (!function_exists('od9_platform_email_log')) {
     /** Append a structured, secret-free line to the self-access JSONL. */
     function od9_platform_email_log(array $row): void
     {
         $row = ['ts' => gmdate('c')] + $row;
-        $dir = __DIR__ . '/../logs';
+        $file = od9_platform_email_log_file();
+        $dir = dirname($file);
         if (!is_dir($dir)) {
             @mkdir($dir, 0775, true);
         }
         @file_put_contents(
-            $dir . '/platform_email.jsonl',
+            $file,
             json_encode($row, JSON_UNESCAPED_SLASHES) . "\n",
             FILE_APPEND | LOCK_EX
         );
