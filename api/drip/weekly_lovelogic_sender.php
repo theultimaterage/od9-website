@@ -46,6 +46,10 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
     fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
 })();
 
+// The drip's PHP errors go outside the docroot (TIER2 L216): error_log on the box is a relative name, so an error
+// would land in a file named error_log in whatever folder the run stands in (includes/drip_error_log.php says why).
+require_once __DIR__ . '/../../includes/drip_error_log.php';
+
 // The founder's hold on od9's marketing mail (2026-11-30, until the manifesto is rewritten): while it is on, a run
 // that could send ends here, before the database. --dry-run sends nothing and still runs (includes/email_hold.php).
 require_once __DIR__ . '/../../includes/email_hold.php';

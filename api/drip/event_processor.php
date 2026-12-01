@@ -49,6 +49,10 @@ if (!debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)) (function () {
     fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
 })();
 
+// The drip's PHP errors go outside the docroot (TIER2 L216): error_log on the box is a relative name, so an error
+// would land in a file named error_log in whatever folder the run stands in (includes/drip_error_log.php says why).
+require_once __DIR__ . '/../../includes/drip_error_log.php';
+
 // One run at a time (TIER2 L207): the SELECT-then-INSERT guard above is not atomic, so two runs that overlap
 // can enrol one event twice. Taken before the database loads (includes/drip_run_lock.php says how).
 require_once __DIR__ . '/../../includes/drip_run_lock.php';

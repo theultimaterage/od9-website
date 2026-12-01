@@ -132,6 +132,11 @@ foreach (['api/drip', 'includes', 'config'] as $d) {
 }
 mkdir("$home/tmp");
 copy("$root/" . LOCK_LIB, "$site/" . LOCK_LIB);
+// Every drip script pins its PHP error log first (includes/drip_error_log.php, TIER2 L216): the real one, with the
+// session store it takes od9_account_home() from.
+foreach (['includes/drip_error_log.php', 'includes/session_store.php'] as $lib) {
+    copy("$root/$lib", "$site/$lib");
+}
 file_put_contents("$site/config/database.php", "<?php\necho '" . REACHED . "', \"\\n\";\nexit(3);\n");
 file_put_contents("$site/includes/chapter_macros.php", "<?php\n");
 foreach (JOBS as $rel) {

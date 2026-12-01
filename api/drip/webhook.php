@@ -28,6 +28,10 @@ error_reporting(E_ALL);
 ini_set('display_errors', 0);
 ini_set('log_errors', 1);
 
+// This endpoint's PHP errors go outside the docroot (TIER2 L216): error_log on the box is a relative name, so an
+// error would land in a file named error_log beside this script (includes/drip_error_log.php says why).
+require_once __DIR__ . '/../../includes/drip_error_log.php';
+
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 

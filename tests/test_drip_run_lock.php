@@ -150,6 +150,11 @@ foreach (['api/drip', 'includes', 'config'] as $d) {
 }
 mkdir("$home/tmp");
 copy("$root/" . LOCK_LIB, "$site/" . LOCK_LIB);
+// Every drip script pins its PHP error log first (includes/drip_error_log.php, TIER2 L216): the real one, with the
+// session store it takes od9_account_home() from.
+foreach (['includes/drip_error_log.php', 'includes/session_store.php'] as $lib) {
+    copy("$root/$lib", "$site/$lib");
+}
 // The founder's mail hold (includes/email_hold.php) is off in this layout: this test is about the lock, and
 // tests/test_email_hold.php proves the hold.
 file_put_contents("$site/includes/email_hold.php", "<?php\nfunction od9_email_hold(string \$job): void {}\n");
