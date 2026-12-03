@@ -1,4 +1,9 @@
 {
+  "db_backup": {
+    "why": "This account runs no backup cron of its own: the platform account's crons/backup-cron.php dumps its one database nightly under the label od9 (read 2026-12-03: UAPI Mysql::list_databases lists only offda9_od9_tickets here; the platform engine's env.php and crons/db-backup.php name it). The prod sentinel checks this declaration each sweep (db-backup-covered); a database added to this account must be added here and to the platform's backup, or the sweep warns db-backup-undeclared.",
+    "covered_by": "fresh-platform",
+    "databases": {"offda9_od9_tickets": "od9"}
+  },
   "$schema_version": "prod-deploy-config.v2",
   "name": "OD9 — offda9.com (Off Da Nine)",
   "site_url": "https://offda9.com",
