@@ -35,9 +35,21 @@ Run from the repo root, under WSL (for native rsync/ssh):
 
 See ~/.claude/skills/prod-deploy/SKILL.md for the schema, flags, and exit codes.
 """
+import sys, pathlib  # no script prints a secret (founder, 2026-11-29)
+# This repo holds only the PHP twin of the filter (private/tools/secret_filter.php). Under WSL ~ holds no
+# .claude, so the Windows home is named the way _CANDIDATES names the engine. The engine's entry installs
+# the filter again; install() wraps a stream once, so that is harmless. The gates below run as children
+# with their own entries; this covers what this file and the engine print.
+_sf = [p / "tools" for p in pathlib.Path(__file__).resolve().parents] + [
+    pathlib.Path.home() / ".claude" / "skills" / "tools", pathlib.Path("/mnt/c/Users/Rage/.claude/skills/tools")]
+sys.path[:0] = [str(p) for p in _sf if (p / "secret_filter.py").is_file()][:1]
+try:
+    import secret_filter; secret_filter.install()
+except ImportError:
+    sys.stderr.write("secret_filter.py not found: this script's output is not filtered\n")
+# progress: prints an "=== <gate> ===" header as each of its own gates starts (citation, Forge log, map, Codex anchors, prose, drip references, rail labels, chapter references, Atlas checks), then the engine prints "Expected duration" and an "=== <phase> ===" header per phase, then "=== Route crawl ===" after a real deploy
 import os
 import runpy
-import sys
 import glob
 import re
 
