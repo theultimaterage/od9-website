@@ -88,6 +88,7 @@ final class SecretFilter
     // in for UTF-8 text, or with their ASCII forms for bytes that are not UTF-8.
     const HUMPS = '(?:[A-Z][a-z]{2,}[0-9]*|[A-Z0-9]+(?=[A-Z][a-z]{2,}|$))+';
     const SHELL_WORD = '(?:\x5c.|"(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'\x5c])';
+    const NETRC_WORD = '(?:"(?:\x5c.|[^"\x5c\n])*"|[^{S}"][^{S}]*)';
     const PATTERNS = [
         'word_split' => ['[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])', ''],
         'placeholder' => ['^(?:<[^<>]*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%\(?[A-Za-z_]*\)?[sd]|\{[A-Za-z_]*\}|\*+'
@@ -115,6 +116,15 @@ final class SecretFilter
         'file_name' => ['\.(?:' . self::FILE_EXT . ')$', 'i'],
         'flag' => ['((?<![A-Za-z0-9])--(?P<name>[A-Za-z][A-Za-z0-9_\-]*)(?:[{S}]+|=))'
             . '(?P<val>(?:\x5c.|"(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'\x5c;&|<>\-])' . self::SHELL_WORD . '*)', ''],
+        // TIER2 L191: .netrc's "password <value>" and mysql -p<value>, the Python rules spelled with {S} (the
+        // reasons, limits and the two pages they follow are written beside _NETRC and _MYSQL_PASSWORD there)
+        'netrc' => ['((?<![^{S}])(?:(?:machine|login|account)[{S}]+' . self::NETRC_WORD . '|default)[{S}]+password[{S}]+)('
+            . self::NETRC_WORD . ')', ''],
+        'netrc_alone' => ['^([{S}]*password[{S}]+)(?![a-z]+[{S}]*$)(' . self::NETRC_WORD . ')(?=[{S}]*$)', ''],
+        'mysql_password' => ['((?<![A-Za-z0-9_.\-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mariadb'
+            . '|mariadb-dump)(?:\.exe)?(?![A-Za-z0-9_\-])[^|;&\n]*?(?<![^{S}])-p)'
+            . '(?![\'"]?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\'"]?(?![^{S}]))'
+            . '("(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'|;&][^{S}|;&]*)', ''],
         'scheme' => ['\A(?:bearer|basic|token|digest|bot)[{S}]+', 'i'],
         'ws_run' => ['[{S}]+', ''],
         'strip' => ['\A[{S}]+|[{S}]+\z', ''],
@@ -529,7 +539,8 @@ final class SecretFilter
             }
         }
         foreach ([['url_password', 'url-password'], ['webhook', 'webhook'], ['curl_user', 'curl-password'],
-                  ['bearer', 'bearer'], ['basic', 'basic-auth']] as [$key, $tag]) {
+                  ['bearer', 'bearer'], ['basic', 'basic-auth'],
+                  ['netrc', 'netrc'], ['netrc_alone', 'netrc'], ['mysql_password', 'mysql-password']] as [$key, $tag]) {
             $s = self::sub($key, function ($m) use ($tag, &$found) {
                 if (str_starts_with($m[2], '<redacted') || self::is('placeholder', $m[2])) {
                     return $m[0];
@@ -1017,6 +1028,14 @@ final class SecretFilterCli
             'a camelCase token name' => [$j('accessTok', 'en: Zz9Yy8Xx7Ww6'), 'Zz9Yy8Xx7Ww6'],
             'a header with dashes' => [$j('x-api-', 'key: Q1w2E3r4T5y6'), 'Q1w2E3r4T5y6'],
             'the session key alone on a line' => [$bw, $bw],
+            // TIER2 L191: .netrc and mysql -p
+            'a one-line .netrc entry' => [$j('machine x.test login rage pass', 'word hunter2abc'), 'hunter2abc'],
+            'a .netrc password alone on its line' => [$j('  pass', 'word Hunter2abc'), 'Hunter2abc'],
+            'a .netrc default entry' => [$j('default login anonymous pass', 'word gu3st-Pw'), 'gu3st-Pw'],
+            'a quoted .netrc password with a space' => [$j('machine x.test login rage pass', 'word "ab9 cd8"'), 'ab9 cd8'],
+            'mysql -p' => [$j('mysql -uroot -p', 'hunter2abc dbname'), 'hunter2abc'],
+            'mysqldump -p' => [$j('mysqldump -h db -u bk -p', 'S3cr3tPw x > x.sql'), 'S3cr3tPw'],
+            'mariadb-dump -p' => [$j('/usr/bin/mariadb-dump -p', "'q9 w8' db | gzip"), 'q9 w8'],
         ];
         foreach ($vendor as $kind => $value) {
             $out = secret_filter_redact($j('found ', $value, ' in the output'));
@@ -1038,6 +1057,10 @@ final class SecretFilterCli
             'an unclosed quote' => [$j('PASS', 'WORD="abc def'), $j('PASS', 'WORD="<redacted:named>')],
             'a flag value with an escaped space' => [$j('--pass', 'word abc\\ def --verbose'), $j('--pass', 'word <redacted:flag> --verbose')],
             'a PHP define with an escaped quote' => [$j("define('DB_", "PASS', 'a\\'b c');"), $j("define('DB_", "PASS', '<redacted:named>');")],
+            'a one-line .netrc entry' => [$j('machine x.test login rage pass', 'word hunter2abc'),
+                $j('machine x.test login rage pass', 'word <redacted:netrc>')],
+            'a .netrc password alone' => [$j('pass', 'word Hunter2abc  '), $j('pass', 'word <redacted:netrc>  ')],
+            'mysql -p' => [$j('mysql -uroot -p', 'hunter2abc dbname'), 'mysql -uroot -p<redacted:mysql-password> dbname'],
         ];
         foreach ($hard as $name => [$line, $want]) {
             $check("$name is masked whole", secret_filter_redact($line) === $want);
@@ -1079,6 +1102,19 @@ final class SecretFilterCli
             "KeyError: 'missing'",
             'café — naïve résumé, 日本語のテキスト, emoji 🙂 and a non‑breaking space',
             '',
+            // TIER2 L191's look-alikes: -p as a port or a flag, mysql -p prompting, a variable, prose about passwords
+            'ssh -p 22 host',
+            'mkdir -p /a/b',
+            'cp -p a b',
+            'mysql -u root -p dbname',
+            'mysql -h h -P 3306',
+            $j('mysql -u root -p', '"$DB_PASS" db'),
+            $j('mysqldump -p', '${DB_PASS} --all-databases | gzip'),
+            'Password reset link sent',
+            $j('pass', 'word required'),
+            $j('the pass', 'word is wrong'),
+            $j('login with your pass', 'word below'),
+            $j('machine x.test login rage pass', 'word $NETRC_PW'),
         ];
         foreach ($benign as $line) {
             $check('an ordinary line is left alone: ' . var_export(substr($line, 0, 48), true), secret_filter_redact($line) === $line, 'changed');
