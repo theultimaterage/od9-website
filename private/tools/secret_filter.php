@@ -158,6 +158,31 @@ final class SecretFilter
         ['(?<![{W}])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}', 'jwt'],
     ];
 
+    // ---- 6. labelled personal numbers (TIER2 L240) --------------------------------------------------------------
+    // Bank Account, Account No., Routing, Card, CVV, SSN, EIN, Date of Birth, Driver's License and PIN numbers behind
+    // their label: sensitive_shapes.json's ten shapes, embedded byte for byte as the JSON holds them (this copy runs
+    // on servers with no JSON beside it; the selftest holds the two equal whenever the JSON is here). set() spells
+    // their \s as {S}, as every pattern above, and compiles them case-insensitive. Group 1 is the label, kept.
+    const PERSONAL = [
+        ['bank account number', '((?<![A-Za-z])(?:bank|checking|savings)[\s_-]*(?:account|acct)(?![A-Za-z])[^:=\n0-9]{0,20}[:=#]\s*["\']?)[0-9][0-9 -]{3,18}[0-9]'],
+        ['account number', '((?<![A-Za-z])(?:account|acct)[\s_.-]*(?:number|num|no\.?|#)(?![A-Za-z])[^:=\n0-9]{0,10}[:=#]?\s*["\']?)[0-9][0-9 -]{3,18}[0-9]'],
+        ['routing number', '((?<![A-Za-z])(?:routing|aba|rtn)(?![A-Za-z])[^:=\n0-9]{0,20}[:=#]\s*["\']?)[0-9]{9}(?![0-9])'],
+        ['card number', '((?<![A-Za-z])(?:card|credit|debit|visa|mastercard|amex|discover)(?![A-Za-z])[^:=\n0-9]{0,25}[:=#]\s*["\']?)(?:[0-9][ -]?){12,18}[0-9](?![0-9])'],
+        ['card security code', '((?<![A-Za-z])(?:cvv2?|cvc2?|security[\s_-]*code)(?![A-Za-z])\s*[:=#]?\s*["\']?)[0-9]{3,4}(?![0-9])'],
+        ['social security number', '((?<![A-Za-z])(?:ssn|social[\s_-]*security)(?![A-Za-z])[^:=\n0-9]{0,15}[:=#]?\s*["\']?)[0-9]{3}[- ]?[0-9]{2}[- ]?[0-9]{4}(?![0-9])'],
+        ['tax ID number', '((?<![A-Za-z])(?:ein|fein|tin|tax[\s_-]*id(?:entification)?)(?![A-Za-z])[^:=\n0-9]{0,15}[:=#]\s*["\']?)[0-9]{2}-?[0-9]{7}(?![0-9])'],
+        ['date of birth', '((?<![A-Za-z])(?:dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday)(?![A-Za-z])[^:=\n0-9]{0,5}[:=]\s*["\']?)(?:[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{2,4}|[0-9]{4}-[0-9]{2}-[0-9]{2})'],
+        ['ID document number', '((?<![A-Za-z])(?:driver\'?s?[\s_-]*licen[sc]e|licen[sc]e[\s_-]*(?:number|num|no\.?|#)|dl[\s_-]*(?:number|no\.?|#)|passport)(?![A-Za-z])[^:=\n0-9]{0,20}[:=#]\s*["\']?)(?=[A-Za-z0-9-]*[0-9])[A-Za-z0-9-]{6,20}'],
+        ['PIN', '((?<![A-Za-z])pin(?![A-Za-z])[\s_-]*(?:number|code|#)?(?![A-Za-z])\s*[:=#]\s*["\']?)[0-9]{4,8}(?![0-9])'],
+    ];
+    // the processors' published sandbox card numbers (sensitive_data.py's TEST_CARDS): quoting one holds no one's card
+    const TEST_CARDS = [
+        '4111111111111111', '4242424242424242', '4012888888881881', '4000000000000002', '4000056655665556',
+        '5105105105105100', '5555555555554444', '5200828282828210', '2223003122003222', '378282246310005',
+        '371449635398431', '340000000000009', '6011111111111117', '6011000990139424', '6011000000000004',
+        '30000000000004', '3569990010095841', '3530111333300000', '6222988812340000',
+    ];
+
     private static array $sets = [];
     private static array $words = [];
     private static bool $utf = true;
@@ -185,6 +210,11 @@ final class SecretFilter
             }
             foreach (self::PREFIXES as $n => [$body, $_tag]) {
                 $set['prefix' . $n] = "\x01" . strtr($body, $rep) . "\x01" . $mod;
+            }
+            foreach (self::PERSONAL as $n => [$_kind, $src]) {
+                // the JSON's \s, at the head of a class ([\s_-]) or alone, spelled as Python's \s
+                $body = str_replace('\s', '[{S}]', str_replace('[\s', '[{S}', $src));
+                $set['personal' . $n] = "\x01" . strtr($body, $rep) . "\x01" . $mod . 'i';
             }
             self::$sets[$i] = $set;
         }
@@ -547,6 +577,16 @@ final class SecretFilter
                 }
                 self::note($found, $tag);
                 return $m[1] . sprintf(self::MASK, $tag);
+            }, $s);
+        }
+        foreach (self::PERSONAL as $n => [$kind, $_src]) {
+            $s = self::sub('personal' . $n, function ($m) use ($kind, &$found) {
+                if ($kind === 'card number'
+                    && in_array(preg_replace('/[^0-9]/', '', substr($m[0], strlen($m[1]))), self::TEST_CARDS, true)) {
+                    return $m[0];
+                }
+                self::note($found, 'personal');
+                return $m[1] . sprintf(self::MASK, 'personal');
             }, $s);
         }
         foreach (self::PREFIXES as $n => [$_body, $tag]) {
@@ -1065,6 +1105,43 @@ final class SecretFilterCli
         foreach ($hard as $name => [$line, $want]) {
             $check("$name is masked whole", secret_filter_redact($line) === $want);
         }
+        // TIER2 L240: labelled personal numbers, each joined at run time (no file may hold a labelled number)
+        $personal = [
+            'bank account number' => [$j('Bank Acc', 'ount #: '), $j('40021', '-77')],
+            'account number' => [$j('Acc', 'ount No.: '), $j('0009', '87654', '321')],
+            'routing number' => [$j('Rout', 'ing: '), $j('0110', '00015')],
+            'card number' => [$j('Visa ca', 'rd: '), $j('4000 1234', ' 5678 9010')],
+            'card security code' => [$j('CV', 'V: '), $j('9', '07')],
+            'social security number' => [$j('SS', 'N: '), $j('078-05', '-1120')],
+            'tax ID number' => [$j('EI', 'N: '), $j('12-34', '56789')],
+            'date of birth' => [$j('Date of Bi', 'rth: '), $j('04/17', '/1990')],
+            'ID document number' => [$j("Driver's Lic", 'ense: '), $j('R534', '-7781-', '9020')],
+            'PIN' => [$j('PI', 'N: '), $j('48', '213')],
+        ];
+        foreach ($personal as $kind => [$label, $value]) {
+            $check("a labelled $kind is masked to <redacted:personal> and its label kept",
+                secret_filter_redact('before ' . $label . $value . ' after') === 'before ' . $label . '<redacted:personal> after');
+        }
+        $upLabel = strtoupper($personal['routing number'][0]);
+        $check('a Routing label in capitals (case-insensitive, as the gate compiles them) is masked',
+            secret_filter_redact($upLabel . $personal['routing number'][1]) === $upLabel . '<redacted:personal>');
+        $check('a personal number and a named secret on one line are each masked once, both labels kept',
+            secret_filter_redact($j($personal['PIN'][0], $personal['PIN'][1], ' api_', 'key: abcd', 'EFGH1234'))
+            === $j($personal['PIN'][0], '<redacted:personal> api_', 'key: <redacted:named>'));
+        $cardLabel = $personal['card number'][0];
+        $check("a processor's published test card is not a card",
+            secret_filter_redact($cardLabel . $j('4111 1111', ' 1111 1111')) === $cardLabel . $j('4111 1111', ' 1111 1111'));
+        $shapesFile = __DIR__ . DIRECTORY_SEPARATOR . 'sensitive_shapes.json';
+        if (is_file($shapesFile)) {
+            $wantShapes = json_decode((string) file_get_contents($shapesFile), true);
+            $check('the embedded personal shapes equal sensitive_shapes.json beside this file, pattern for pattern',
+                $wantShapes === SecretFilter::PERSONAL);
+            $check("a sample for every personal shape, in the JSON's order",
+                is_array($wantShapes) && array_column($wantShapes, 0) === array_keys($personal));
+        } else {
+            echo "selftest: the embedded personal shapes against sensitive_shapes.json -> SKIPPED"
+                . " (no sensitive_shapes.json beside this file, as on a server copy)\n";
+        }
         $check('a file name and line number are not a name and its value',
             secret_filter_redact('tools/session_store.py:12: def load(self):') === 'tools/session_store.py:12: def load(self):');
         $check('the rest of a JSON line is kept', str_ends_with(secret_filter_redact($named['a JSON password'][0]), '"user": "rage"}'));
@@ -1115,6 +1192,14 @@ final class SecretFilterCli
             $j('the pass', 'word is wrong'),
             $j('login with your pass', 'word below'),
             $j('machine x.test login rage pass', 'word $NETRC_PW'),
+            // TIER2 L240's look-alikes (sensitive_data.py's own false-positive list)
+            $j('Sandbox test ca', "rd: 4111 1111", " 1111 1111 (Square's published value)"),
+            'the routing table for /api/v1', 'account settings page, account number format',
+            'card component: Card.tsx', $j('pin the dependency: ', 'requests==2.32'), 'license: MIT',
+            'passport.authenticate("local")', $j('dob column added in ', 'migration 117'), $j('PIN_CODE_', 'LENGTH = 6'),
+            $j('order #10', '01 total 45.00'), $j('Business/Mobile: (877) ', '555-0100'), 'git log --oneline -3',
+            $j('Address: 10', '0 Example St.'), $j('commit 50855', '93 fix(email)'), $j('cvv in 20', '26 is still required'),
+            $j('tin roof: 1', '23 squares'),
         ];
         foreach ($benign as $line) {
             $check('an ordinary line is left alone: ' . var_export(substr($line, 0, 48), true), secret_filter_redact($line) === $line, 'changed');
