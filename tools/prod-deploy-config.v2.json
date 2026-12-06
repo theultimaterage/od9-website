@@ -709,5 +709,9 @@
         ".webm"
       ]
     }
-  }
+  },
+  "deploy_coverage_held_on_server": [
+    {"path": "config/database.php", "why": "production keeps its own entry file: excluded since eed0fd6, and a49fa50 records the live hardening as everything but the entry file; .gitignore:32 names it"},
+    {"path": "dashboard/includes/db.php", "why": "production holds an equal copy: the sentinel's handmanaged check of 2026-12-06 07:54Z reads it as differing from production by line endings only"}
+  ]
 }
