@@ -89,6 +89,7 @@ final class SecretFilter
     const HUMPS = '(?:[A-Z][a-z]{2,}[0-9]*|[A-Z0-9]+(?=[A-Z][a-z]{2,}|$))+';
     const SHELL_WORD = '(?:\x5c.|"(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'\x5c])';
     const NETRC_WORD = '(?:"(?:\x5c.|[^"\x5c\n])*"|[^{S}"][^{S}]*)';
+    const VERDICT_PIECE = '(?:[a-z]+|[A-Z][a-z]+|[A-Z]{1,5}s?|[0-9]+(?:[.,:][0-9]+)*%?)';
     const PATTERNS = [
         'word_split' => ['[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])', ''],
         'placeholder' => ['^(?:<[^<>]*>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%\(?[A-Za-z_]*\)?[sd]|\{[A-Za-z_]*\}|\*+'
@@ -97,6 +98,15 @@ final class SecretFilter
         'pathlike' => ['^(?:~[/\x5c]|\.{1,2}[/\x5c]|[A-Za-z]:[/\x5c]|/(?=[A-Za-z0-9_.\-]+/))', ''],
         'ident' => ['^[a-z][a-z0-9]*(?:[_.\-][a-z0-9]+)*$', ''],
         'hexlike' => ['^[0-9a-fA-F]+(?:-[0-9a-fA-F]+)*$', ''],
+        // TIER2 L245: a complete arithmetic expansion is not a value, and the verdict word (a line-leading upper-case
+        // PASS: then five or more plain words); TIER2 L274: a structure opener. The reasons and the residue are
+        // written beside _ARITH, _verdict_prose and _is_structure_opener in secret_filter.py.
+        'arith' => ['\A\$\(\([A-Za-z0-9_$+\-*/%<>=!&|^~?:, \t]*\)\)\z', ''],
+        'arith_word' => ['\A\$\(\([A-Za-z0-9_$+\-*/%<>=!&|^~?:, \t]*\)\)(?![^{S};|&])', ''],
+        'verdict_lead' => ['\A[ \t]*\z', ''],
+        'verdict_word' => ['\A[("\']*' . self::VERDICT_PIECE . '(?:[-\'/]' . self::VERDICT_PIECE . ')*(?:\(s\))?[.,;:!?)"\']*\z', ''],
+        'verdict_punct' => ['\A(?:-{1,2}|&|/)\z', ''],
+        'verdict_masked' => ['\A[("\']*<redacted:[a-z-]+>[.,;:!?)"\']*\z', ''],
         'run' => ['[A-Za-z0-9+/=_\-]{20,}', ''],
         'ident_piece' => ['\A(?:[a-z0-9]+|[A-Z0-9]+|' . self::HUMPS . '|[a-z]+' . self::HUMPS . ')\z', ''],
         'dash_split' => ['[-_]', ''],
@@ -409,7 +419,8 @@ final class SecretFilter
         if ($v === '' || str_starts_with($v, '<redacted')) {
             return true;
         }
-        if (self::is('placeholder', $v) || isset(self::words()['ok'][self::lower($v)]) || self::is('number', $v)) {
+        if (self::is('placeholder', $v) || isset(self::words()['ok'][self::lower($v)]) || self::is('number', $v)
+            || self::is('arith', $v)) {
             return true;
         }
         if ((self::is('pathlike', $v) || self::is('file_name', $v)) && !self::hasRandomRun($v)) {
@@ -419,6 +430,29 @@ final class SecretFilter
             return true;
         }
         return false;
+    }
+
+    /** The verdict word (TIER2 L245): $val, the text after a line-leading PASS:, is five or more plain words. */
+    private static function verdictProse(string $val): bool
+    {
+        $words = 0;
+        foreach (self::split('ws_run', $val, self::$utf) as $tok) {
+            if (self::is('verdict_punct', $tok) || self::is('verdict_masked', $tok)) {
+                continue;
+            }
+            if (!self::is('verdict_word', $tok)) {
+                return false;
+            }
+            $words++;
+        }
+        return $words >= 5;
+    }
+
+    /** structure_opener (TIER2 L274): a value that is exactly { or [ with nothing after it on the line. */
+    private static function structureOpener(string $val): bool
+    {
+        $v = self::strip($val);
+        return $v === '{' || $v === '[';
     }
 
     /** Where the value that starts at $s[$start] ends (secret_filter.py's _value_extent, in bytes). */
@@ -465,8 +499,16 @@ final class SecretFilter
             $q = ($val !== '' && ($val[0] === '"' || $val[0] === "'")) ? $val[0] : '';
             $closed = $q !== '' && strlen($val) >= 2 && str_ends_with($val, $q);
             $inner = $closed ? (string) substr($val, 1, -1) : (string) substr($val, strlen($q));
+            if ($q === '' && (self::structureOpener($val) || ($name === 'PASS' && $m['q'][0] === ''
+                    && str_starts_with($m['sep'][0], ':') && self::is('verdict_lead', (string) substr($s, 0, $start))
+                    && self::verdictProse($val)))) {
+                $scan = $vstart;   // a structure opener, or the verdict word's PASS head: the rest of the line is judged on
+                continue;
+            }
             if ($q !== '') {
                 $first = $inner;
+            } elseif (self::is('arith_word', $inner, $am)) {
+                $first = $am[0];
             } else {
                 $parts = self::split('ws_run', $inner, self::$utf);
                 $first = rtrim($parts[0] ?? '', ",;)]}'\"");
@@ -1076,6 +1118,34 @@ final class SecretFilterCli
             'mysql -p' => [$j('mysql -uroot -p', 'hunter2abc dbname'), 'hunter2abc'],
             'mysqldump -p' => [$j('mysqldump -h db -u bk -p', 'S3cr3tPw x > x.sql'), 'S3cr3tPw'],
             'mariadb-dump -p' => [$j('/usr/bin/mariadb-dump -p', "'q9 w8' db | gzip"), 'q9 w8'],
+            // TIER2 L245 and L274: the look-alikes of a verdict line, a shell counter and a structure opener stay
+            // masked (no colon in these names: the filter masks a printed label after "PASS:")
+            'a random token after a line-leading upper-case PASS and colon' => [$j('PASS: ', 'Zz9Yy8', 'Xx7Ww6'), $j('Zz9Yy8', 'Xx7Ww6')],
+            'two words after PASS and colon' => [$j('PASS: ', 'tango ', 'foxtrot'), $j('tango ', 'foxtrot')],
+            'four plain words after PASS and colon (five are needed)' => [$j('PASS: ', 'alpha bravo ', 'charlie delta'),
+                $j('alpha bravo ', 'charlie delta')],
+            'a hyphenated passphrase after PASS and colon' => [$j('PASS: ', 'staple-', 'orbit-', 'lantern-', 'quill'),
+                $j('staple-', 'orbit-', 'lantern-', 'quill')],
+            'five plain words after a lower-case pass and colon (a YAML key)' => [$j('pa', 'ss: ', 'alpha bravo charlie ', 'delta echo'),
+                $j('alpha bravo charlie ', 'delta echo')],
+            'five plain words after a capitalised Pass and colon' => [$j('Pa', 'ss: ', 'alpha bravo charlie ', 'delta echo'),
+                $j('alpha bravo charlie ', 'delta echo')],
+            'a verdict line with one random word among its words' => [$j('PASS: the swap holds ', 'Ab1Cd2', 'Ef3Gh4', ' on both sides'),
+                $j('Ab1Cd2', 'Ef3Gh4')],
+            'a secret named later on a verdict line' => [$j('PASS: the swap holds on both sides, pass', 'word: Lantern'), 'Lantern'],
+            'a counter whose expansion holds junk that is not arithmetic' => [$j('pass=$((', 'q9@W', 'x))'), $j('q9@W', 'x')],
+            'an expansion that never closes' => [$j('pass=$((', 'Hunter2abc'), 'Hunter2abc'],
+            'a brace with a value after it on the same line' => [$j('"pass": {"x": "', 'Ab1Cd2', 'Ef3Gh4Ij5', '"}'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
+            // the leader's stop-1 survivors (2026-12-06): each exemption holds only where it was meant to
+            'five plain words after PASS and colon not at the line start' => [$j('note PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
+                $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a hash and PASS and colon' => [$j('# PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
+                $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a dash and PASS and colon' => [$j('- PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
+                $j('alpha bravo ', 'charlie delta echo')],
+            'a random token glued after a complete expansion' => [$j('pass=$((pass+1))', 'Ab1Cd2', 'Ef3Gh4'), $j('Ab1Cd2', 'Ef3Gh4')],
+            'a brace, a space and a one-line object' => [$j('"pass": { "x": "', 'Ab1Cd2', 'Ef3Gh4Ij5', '" }'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
+            'a bracket, a space and a one-line list' => [$j('"pass": [ "', 'Ab1Cd2', 'Ef3Gh4Ij5', '" ]'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
         ];
         foreach ($vendor as $kind => $value) {
             $out = secret_filter_redact($j('found ', $value, ' in the output'));
@@ -1192,6 +1262,23 @@ final class SecretFilterCli
             $j('the pass', 'word is wrong'),
             $j('login with your pass', 'word below'),
             $j('machine x.test login rage pass', 'word $NETRC_PW'),
+            // TIER2 L245: the verdict word (the bot's lens test line, a real take's guard line, the sentinel's
+            // drip_refs_check fixture) and shell counters; L274: structure openers
+            'PASS: swap the parties and it holds.',
+            'PASS: mechanism-named. Documented decisions (staff cut by nearly half, seven of 12 offices closed, 2020 rule '
+            . "reinstated) plus a school's incentive to judge itself gently explain 29 investigations out of 200-plus "
+            . "complaints; the take claims no order to bury cases, and marks the senators' question about directed "
+            . 'priorities as an open question.',
+            'PASS: 0 finding(s) over 52 mail units, none above baseline (20 baselined units).',
+            '  PASS: the take names the seat -- not the person / party, and it holds for the US and EU too',
+            'pass=$((pass+1))',
+            '    pass=$(( pass + 1 ))',
+            'pass=$((pass + 1)); echo done',
+            'pass="$((pass+1))"',
+            '"last_pass": {',
+            '  "tokens": [',
+            '    "pass_history": [',
+            'SECRETS = {',
             // TIER2 L240's look-alikes (sensitive_data.py's own false-positive list)
             $j('Sandbox test ca', "rd: 4111 1111", " 1111 1111 (Square's published value)"),
             'the routing table for /api/v1', 'account settings page, account number format',
