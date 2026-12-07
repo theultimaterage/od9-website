@@ -21,8 +21,10 @@
 # Never prints a matched value — only file:line and TYPE. Echoing a near-miss into the
 # terminal is how a caught secret becomes a leaked one.
 #
-# Bypass: git commit --no-verify  (disables EVERY gate in that commit — if this fired on a
-# false positive, widen PLACEHOLDER/IS_PATH/ALLOW_FILE in tools/secret-scan.py instead.)
+# Bypass: git commit --no-verify  (disables EVERY gate in that commit). If this fired on a
+# false positive, narrow the rule that fired in ~/.claude/skills/tools/secret-scan.py, with a
+# selftest case for the false positive AND a real look-alike at its edge (TIER2 L49: there is
+# no template-file exemption any more, and an exemption wider than its false positive is a hole).
 
 set -uo pipefail
 
