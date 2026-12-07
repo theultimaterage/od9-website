@@ -24,6 +24,15 @@ if (php_sapi_name() !== 'cli') {
     die("CLI only.\n");
 }
 
+(function () { // no script prints a secret (founder, 2026-11-29)
+    for ($d = __DIR__, $p = null; $d !== $p; $p = $d, $d = dirname($d)) {
+        if (is_file($f = $d . '/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+    }
+    $h = getenv('HOME') ?: getenv('USERPROFILE');
+    if ($h && is_file($f = $h . '/.claude/skills/tools/secret_filter.php')) { require_once $f; return secret_filter_install(); }
+    fwrite(STDERR, "secret_filter.php not found: this script's output is not filtered\n");
+})();
+
 $configPath = __DIR__ . '/../config/database.php';
 if (!file_exists($configPath)) $configPath = __DIR__ . '/config/database.php';
 if (!file_exists($configPath)) $configPath = __DIR__ . '/../../config/database.php';

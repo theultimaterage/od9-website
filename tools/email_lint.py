@@ -27,6 +27,14 @@ Usage:
     python tools/email_lint.py --selftest   # prove every rule can see its own positive
 """
 from __future__ import annotations
+# progress: ends within seconds (a handful of templates); prints one line per finding and a verdict
+import sys, pathlib  # no script prints a secret (founder, 2026-11-29)
+_sf = [p / "tools" for p in pathlib.Path(__file__).resolve().parents] + [pathlib.Path.home() / ".claude" / "skills" / "tools"]
+sys.path[:0] = [str(p) for p in _sf if (p / "secret_filter.py").is_file()][:1]
+try:
+    import secret_filter; secret_filter.install()
+except ImportError:
+    sys.stderr.write("secret_filter.py not found: this script's output is not filtered\n")
 import argparse
 import re
 import sys
