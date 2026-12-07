@@ -46,6 +46,7 @@ if (is_file($_od9_plat_cfg)) {
 }
 
 require_once __DIR__ . '/session_store.php';   // od9_account_home()
+require_once __DIR__ . '/unsubscribe_link.php';   // od9_unsubscribe_url(), the signed link (TIER2 L149)
 
 if (!function_exists('od9_platform_email_log_file')) {
     /** /home/<account>/logs/platform_email.jsonl on the server; the checkout's logs/ here. $here stands in for this folder in tests. */
@@ -202,7 +203,7 @@ if (!function_exists('od9_send_via_platform')) {
             'title'     => (string) ($opts['title'] ?? $subject),
         ];
         if (empty($opts['unsubscribe_url'])) {
-            $vars['unsubscribe_url'] = 'https://offda9.com/unsubscribe.php?email=' . rawurlencode($to);
+            $vars['unsubscribe_url'] = od9_unsubscribe_url($to);
         }
         foreach (['preheader', 'transmission', 'unsubscribe_url', 'cta_label', 'cta_url'] as $k) {
             if (!empty($opts[$k])) {

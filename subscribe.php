@@ -56,6 +56,7 @@ require_once $_mailLib;
 $_layoutLib = __DIR__ . '/includes/email_layout.php';
 if (!file_exists($_layoutLib)) $_layoutLib = __DIR__ . '/../includes/email_layout.php';
 require_once $_layoutLib;
+require_once dirname($_layoutLib) . '/unsubscribe_link.php';   // the signed unsubscribe link (TIER2 L149)
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -249,15 +250,13 @@ function sendVerificationEmail(string $email, string $firstName, string $token):
     $html = od9_email_layout($inner, [
         'title'           => $subject,
         'preheader'       => 'One tap to confirm your OD9 subscription.',
-        'unsubscribe_url' => 'https://offda9.com/unsubscribe.php?email=' . rawurlencode($email),
+        'unsubscribe_url' => od9_unsubscribe_url($email),
     ]);
 
-    $unsub = '<https://offda9.com/unsubscribe.php?email=' . rawurlencode($email)
-           . '>, <mailto:contact@offda9.com?subject=unsubscribe>';
     return od9_send_mail($email, $subject, $html, [
         'from_email'       => 'noreply@offda9.com',
         'from_name'        => 'The OD9 Movement',
         'reply_to'         => 'contact@offda9.com',
-        'list_unsubscribe' => $unsub,
+        'list_unsubscribe' => od9_unsubscribe_header($email),
     ]);
 }

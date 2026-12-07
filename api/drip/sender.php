@@ -75,6 +75,8 @@ require_once dirname($_layoutLib) . '/chapter_macros.php';
 // Who may still be mailed, a template's own subject and preheader, the refusal of a leftover {{token}}, and
 // personalize() (TIER2 L211; includes/drip_welcome.php says why).
 require_once __DIR__ . '/../../includes/drip_welcome.php';
+// The signed unsubscribe link and its List-Unsubscribe header (TIER2 L149): the only builder of the link.
+require_once dirname($_layoutLib) . '/unsubscribe_link.php';
 
 const FROM_EMAIL = 'noreply@offda9.com';
 const FROM_NAME  = 'The OD9 Movement';
@@ -189,8 +191,7 @@ foreach ($rows as $en) {
         }
 
         // Send via the unified Brevo-signed mailer.
-        $unsub = '<https://offda9.com/unsubscribe.php?email=' . rawurlencode($en['email'])
-               . '>, <mailto:contact@offda9.com?subject=unsubscribe>';
+        $unsub = od9_unsubscribe_header($en['email']);
         $ok = od9_send_mail($en['email'], $step['subject'], $html, [
             'from_email'       => FROM_EMAIL,
             'from_name'        => FROM_NAME,

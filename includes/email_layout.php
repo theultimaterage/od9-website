@@ -46,14 +46,18 @@ HTML;
  *   - title           string  <title> + default preheader
  *   - preheader       string  hidden inbox-preview line
  *   - transmission    string  optional, e.g. "07 / 33" -> "Transmission 07 / 33"
- *   - unsubscribe_url string  defaults to the {{EMAIL}} token form so each
- *                             sender's personalize() resolves it
+ *   - unsubscribe_url string  the address's signed link (od9_unsubscribe_url() in
+ *                             includes/unsubscribe_link.php); defaults to the
+ *                             {{unsubscribe_url}} token, which each sender's
+ *                             personalize() resolves to that signed link per
+ *                             recipient. The layout never builds the link itself:
+ *                             it has no address to sign (TIER2 L149).
  */
 if (!function_exists('od9_email_layout')) {
     function od9_email_layout(string $bodyHtml, array $opts = []): string {
         $title = htmlspecialchars($opts['title'] ?? 'OD9', ENT_QUOTES, 'UTF-8');
         $unsub = htmlspecialchars(
-            $opts['unsubscribe_url'] ?? (OD9_EMAIL_SITE_URL . '/unsubscribe.php?email={{EMAIL}}'),
+            $opts['unsubscribe_url'] ?? '{{unsubscribe_url}}',
             ENT_QUOTES,
             'UTF-8'
         );

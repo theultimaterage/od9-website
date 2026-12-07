@@ -43,6 +43,8 @@ $_mailHelper = __DIR__ . '/../includes/mail.php';
 if (!file_exists($_mailHelper)) $_mailHelper = __DIR__ . '/includes/mail.php';
 if (!file_exists($_mailHelper)) $_mailHelper = __DIR__ . '/../../includes/mail.php';
 require_once $_mailHelper;
+// The signed unsubscribe link and its List-Unsubscribe header (TIER2 L149): the only builder of the link.
+require_once dirname($_mailHelper) . '/unsubscribe_link.php';
 
 const CAMPAIGN     = 'founding_patron_launch_2026_05';
 const FROM_EMAIL   = 'noreply@offda9.com';
@@ -123,7 +125,7 @@ foreach ($recipients as $r) {
     }
 
     $firstName = trim((string)($r['first_name'] ?? ''));
-    $unsub = 'https://offda9.com/unsubscribe.php?email=' . urlencode($email);
+    $unsub = od9_unsubscribe_url($email);
 
     $body = str_replace(
         ['{{first_name|Hey}}', '{{unsubscribe_url}}'],
@@ -141,7 +143,7 @@ foreach ($recipients as $r) {
         'from_email'       => FROM_EMAIL,
         'from_name'        => FROM_NAME,
         'reply_to'         => REPLY_TO,
-        'list_unsubscribe' => '<' . $unsub . '>, <mailto:contact@offda9.com?subject=unsubscribe>',
+        'list_unsubscribe' => od9_unsubscribe_header($email),
     ]);
     if ($ok) {
         $sent++;

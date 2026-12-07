@@ -32,6 +32,7 @@
  */
 
 require_once __DIR__ . '/email_layout.php';
+require_once __DIR__ . '/unsubscribe_link.php';   // the signed unsubscribe link (TIER2 L149)
 
 const OD9_WELCOME_SEQUENCE = 'welcome';
 const OD9_SIGNUP_KEY_PREFIX = 'signup:';
@@ -146,7 +147,7 @@ function od9_drip_personalize(string $html, array $en): string
 {
     $first = trim((string)($en['first_name'] ?? ''));
     $name = $first !== '' ? $first : 'Friend';
-    $unsubUrl = 'https://offda9.com/unsubscribe.php?email=' . urlencode($en['email']);
+    $unsubUrl = htmlspecialchars(od9_unsubscribe_url((string) $en['email']), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     return str_replace(
         ['{{username}}', '{{first_name}}', '{{FIRST_NAME}}', '{{NAME}}', '{{email}}', '{{EMAIL}}', '{{unsubscribe_url}}', '{{UNSUBSCRIBE_URL}}'],
         [

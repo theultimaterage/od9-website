@@ -32,6 +32,7 @@
  * test names both. Put the handler in DOORS, guarded, and the page in FORM_PAGES.
  */
 declare(strict_types=1);
+// progress: ends within seconds; prints one PASS or FAIL line per check and a count at the end
 chdir(dirname(__DIR__));
 
 $pass = 0;
@@ -56,6 +57,15 @@ const DOORS = [
         'brake'  => false,
         'writes' => ['od9_send_mail('],
     ],
+    // TIER2 L149 (2026-12-07): its "Email me the link" form mails the address typed in its own signed link. The
+    // unsubscribe itself needs that link's token and no guard (a mail client's one-click POST carries no session);
+    // tests/test_unsubscribe_needs_a_signed_link.php proves both halves.
+    'unsubscribe.php' => [
+        'why'    => 'the unsubscribe page: its link form mails a typed address its signed link',
+        'pass'   => null,   // no caller but a person's browser asks for a link
+        'brake'  => false,
+        'writes' => ['od9_send_mail('],
+    ],
 ];
 
 /** Files that take a POST and are not a door for a stranger's words, with what each is. */
@@ -71,7 +81,6 @@ const NOT_A_DOOR = [
     'dashboard/settings.php'      => 'the dashboard: a signed-in member only',
     'dashboard/tour-state.php'    => 'the dashboard: a signed-in member only',
     'dashboard/welcome.php'       => 'the dashboard: a signed-in member only',
-    'unsubscribe.php'             => 'changes a stored row and never adds one or mails; it acts on a typed address alone when the row has no token (its own header): found 2026-11-27, outside the form checks, a line in ~/.claude/TIER2.md',
 ];
 
 /** Pages whose form posts to a door, the form's opening tag, and how its proof is made. */
@@ -80,19 +89,21 @@ const FORM_PAGES = [
     'join.php'                 => ['form' => '<form id="joinPageForm"', 'door' => 'subscribe.php', 'proof' => 'session', 'fetch' => true],
     'wake-up.php'              => ['form' => '<form id="wakeUpForm"', 'door' => 'subscribe.php', 'proof' => 'session', 'fetch' => true],
     'includes/email-popup.php' => ['form' => '<form class="email-signup-form" id="popupSignupForm"', 'door' => 'subscribe.php', 'proof' => 'stamp', 'fetch' => true],
+    'unsubscribe.php'          => ['form' => '<form class="unsub-form"', 'door' => 'unsubscribe.php', 'proof' => 'session', 'fetch' => false],
 ];
 
 /** Files that name a door's address and are not a form page, with why. */
 const NAMES_A_DOOR = [
-    'subscribe.php'       => 'the door itself',
-    'contact-handler.php' => 'the door itself',
+    'subscribe.php'                 => 'the door itself',
+    'contact-handler.php'           => 'the door itself',
+    'includes/unsubscribe_link.php' => 'the only builder of the signed unsubscribe link, and the confirm button that posts a signed link back (no guard: the token is the authority)',
 ];
 
 /** Callers of the platform mirror, which writes the platform's email_subscribers row for a state change. */
 const MIRROR_CALLERS = [
     'subscribe.php'   => 'a signup, after the guard, the brake and the limit',
     'verify.php'      => 'a confirmation, from the link mailed to the address',
-    'unsubscribe.php' => 'an unsubscribe (see NOT_A_DOOR)',
+    'unsubscribe.php' => 'an unsubscribe, only by the address\'s own signed link (includes/unsubscribe_link.php)',
 ];
 
 /** PHP with its comments removed; any other text as it is. */
@@ -169,8 +180,13 @@ foreach (DOORS as $door => $d) {
         $brake = strpos($code, 'SignupBrake::admit(');
         ok($brake !== false && $admit < $brake && $brake < $limit, "{$door}: the brake comes after the guard and before the limit");
     }
-    ok(preg_match('/FormGuard::admit\([^;]*od9_form_caller\(\s*\[\s*' . $d['pass'] . '\s*\]/s', $code) === 1,
-       "{$door}: the only pass it takes is its own caller's ({$d['pass']}), checked inside the guard's call");
+    if ($d['pass'] === null) {
+        ok(strpos($code, 'od9_form_caller(') === false && preg_match('/FormGuard::admit\([^;]*\)\s*;/s', $code) === 1,
+           "{$door}: takes no caller's pass: only a person's browser is admitted");
+    } else {
+        ok(preg_match('/FormGuard::admit\([^;]*od9_form_caller\(\s*\[\s*' . $d['pass'] . '\s*\]/s', $code) === 1,
+           "{$door}: the only pass it takes is its own caller's ({$d['pass']}), checked inside the guard's call");
+    }
     ok(preg_match('#require_once\s+\$?[^;]*od9_form_guard\.php#', $code) === 1, "{$door}: loads the guard through includes/od9_form_guard.php");
 }
 foreach ($codes as $p => $code) {
@@ -208,7 +224,7 @@ foreach ($files as $p) {
         continue;
     }
     $code = $codes[$p] ?? code_of($p);
-    foreach (['subscribe.php', 'contact-handler.php'] as $door) {
+    foreach (array_keys(DOORS) as $door) {
         if (preg_match('#["\'/]' . preg_quote($door, '#') . '\b#', $code) === 1) {
             $naming[$p] = true;
         }

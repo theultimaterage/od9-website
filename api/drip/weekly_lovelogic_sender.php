@@ -94,6 +94,8 @@ require_once $_mailHelper;
 $_layoutLib = __DIR__ . '/../../includes/email_layout.php';
 if (!file_exists($_layoutLib)) $_layoutLib = __DIR__ . '/includes/email_layout.php';
 require_once $_layoutLib;
+// The signed unsubscribe link and its List-Unsubscribe header (TIER2 L149): the only builder of the link.
+require_once dirname($_layoutLib) . '/unsubscribe_link.php';
 
 // ---- CLI args ----
 $opts = getopt('', ['week::', 'dry-run', 'test-email::', 'preview::']);
@@ -166,8 +168,9 @@ if ($_unknownIds) {
         . implode(', ', array_unique($_unknownIds)) . "\n");
     exit(2);
 }
-// Render the markdown body into the shared branded shell. {{EMAIL}} in the
-// layout footer's unsubscribe link is resolved per-recipient by personalize().
+// Render the markdown body into the shared branded shell. The layout footer's
+// unsubscribe link is the {{unsubscribe_url}} token, resolved per recipient by
+// personalize() to that address's signed link (TIER2 L149).
 $html = od9_email_layout(mdToHtml($body), [
     'title'        => $subject,
     'transmission' => sprintf('%02d / %d', $week, TOTAL_WEEKS),
@@ -214,8 +217,7 @@ foreach ($recipients as $r) {
     $personalized = personalize($html, $r);
     // od9_send_mail supplies List-Unsubscribe-Post, X-Mailer, and Message-ID
     // itself, and handles SMTP+DKIM (prod) / Mailtrap capture (local).
-    $unsub = '<https://offda9.com/unsubscribe.php?email=' . rawurlencode($r['email'])
-           . '>, <mailto:contact@offda9.com?subject=unsubscribe>';
+    $unsub = od9_unsubscribe_header($r['email']);
     $ok = od9_send_mail($r['email'], $subject, $personalized, [
         'from_email'       => FROM_EMAIL,
         'from_name'        => FROM_NAME,
@@ -304,11 +306,12 @@ function mdToHtml(string $md): string {
 function personalize(string $html, array $r): string {
     $name = $r['first_name'] ?? $r['name'] ?? 'Friend';
     return str_replace(
-        ['{{NAME}}', '{{FIRST_NAME}}', '{{EMAIL}}'],
+        ['{{NAME}}', '{{FIRST_NAME}}', '{{EMAIL}}', '{{unsubscribe_url}}'],
         [
             htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
             htmlspecialchars($name, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
             urlencode($r['email']),
+            htmlspecialchars(od9_unsubscribe_url($r['email']), ENT_QUOTES | ENT_HTML5, 'UTF-8'),
         ],
         $html
     );

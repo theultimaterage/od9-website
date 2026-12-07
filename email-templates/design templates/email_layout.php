@@ -53,7 +53,7 @@ if (!function_exists('od9_email_layout')) {
     function od9_email_layout(string $bodyHtml, array $opts = []): string {
         $title = htmlspecialchars($opts['title'] ?? 'OD9', ENT_QUOTES, 'UTF-8');
         $unsub = htmlspecialchars(
-            $opts['unsubscribe_url'] ?? (OD9_EMAIL_SITE_URL . '/unsubscribe.php?email={{EMAIL}}'),
+            $opts['unsubscribe_url'] ?? '{{unsubscribe_url}}',   // the signed link, per recipient (TIER2 L149)
             ENT_QUOTES,
             'UTF-8'
         );
