@@ -48,6 +48,7 @@ try:
 except ImportError:
     sys.stderr.write("secret_filter.py not found: this script's output is not filtered\n")
 # progress: prints an "=== <gate> ===" header as each of its own gates starts (citation, Forge log, map, Codex anchors, prose, drip references, rail labels, chapter references, Atlas checks), then the engine prints "Expected duration" and an "=== <phase> ===" header per phase, then "=== Route crawl ===" after a real deploy
+# progress-via: ~/.claude/skills/prod-deploy/deploy.py
 import os
 import runpy
 import glob
