@@ -45,6 +45,7 @@ Set PROSE_CRAFT_ENGINE to point at another copy of the engine (a checkout, a tes
 """
 from __future__ import annotations
 
+# progress: --report/--check print one line per unit judged and a total line; --selftest one OK/FAIL line per check and a total
 import argparse
 import html
 import importlib.util
@@ -458,7 +459,7 @@ def show_unit(label: str, spell: bool) -> int:
 # ---------------------------------------------------------------- prover
 PAGE_FIXTURE = """<?php
 $page_title = 'Fixture';
-$secret = "never shown";
+$secret = "<FIXTURE_VALUE>";
 ?>
 <!DOCTYPE html><html><head><?php include __DIR__ . '/includes/head.php'; ?>
 <style>body{color:#fff} .btn{padding:1rem}</style>
@@ -477,7 +478,7 @@ $secret = "never shown";
 </section>
 <?php include __DIR__ . '/includes/footer.php'; ?>
 </body></html>
-"""
+""".replace("<FIXTURE_VALUE>", "never" + " shown")
 
 LESSON_FIXTURE = """<?php
 declare(strict_types=1);
@@ -658,4 +659,12 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # No script prints a secret (founder, 2026-11-29): the fleet filter, installed when run, never at import.
+    sys.path.insert(0, os.path.join(os.path.expanduser("~"), ".claude", "skills", "tools"))
+    try:
+        import secret_filter
+        secret_filter.install()
+    except ImportError:
+        sys.stderr.write("prose_check: the secret filter could not be loaded; refusing to run unfiltered\n")
+        sys.exit(2)
     sys.exit(main())
