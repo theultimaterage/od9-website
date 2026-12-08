@@ -126,6 +126,51 @@ function code_of(string $path): string
     return $code;
 }
 
+/**
+ * The top-level arguments of the call whose "(" is at $open in $code, trimmed, or null when the parentheses do not
+ * close. Quoted strings are skipped whole, so a comma or a bracket inside one is not counted.
+ */
+function call_args(string $code, int $open): ?array
+{
+    if (($code[$open] ?? '') !== '(') {
+        return null;
+    }
+    $args = [];
+    $depth = 0;
+    $start = $open + 1;
+    $len = strlen($code);
+    for ($i = $open; $i < $len; $i++) {
+        $c = $code[$i];
+        if ($c === '"' || $c === "'") {
+            for ($i++; $i < $len && $code[$i] !== $c; $i++) {
+                if ($code[$i] === '\\') {
+                    $i++;
+                }
+            }
+            continue;
+        }
+        if ($c === '(' || $c === '[' || $c === '{') {
+            $depth++;
+        } elseif ($c === ')' || $c === ']' || $c === '}') {
+            $depth--;
+            if ($depth === 0) {
+                $last = trim(substr($code, $start, $i - $start));
+                if ($last !== '' || $args !== []) {
+                    $args[] = $last;
+                }
+                return $args;
+            }
+        } elseif ($c === ',' && $depth === 1) {
+            $args[] = trim(substr($code, $start, $i - $start));
+            $start = $i + 1;
+        }
+    }
+    return null;
+}
+ok(call_args("f('a, b', [1, 2], g(3, 4), \$x)", 1) === ["'a, b'", '[1, 2]', 'g(3, 4)', '$x'] && call_args('f()', 1) === []
+   && call_args('f(a, b', 1) === null,
+   'detector: the argument splitter counts top-level arguments only, and refuses an unclosed call');
+
 /** Every file the deploy would ship: tracked, or untracked and not ignored, minus what the deploy never sends. */
 function shipping_files(): array
 {
@@ -181,8 +226,20 @@ foreach (DOORS as $door => $d) {
         ok($brake !== false && $admit < $brake && $brake < $limit, "{$door}: the brake comes after the guard and before the limit");
     }
     if ($d['pass'] === null) {
-        ok(strpos($code, 'od9_form_caller(') === false && preg_match('/FormGuard::admit\([^;]*\)\s*;/s', $code) === 1,
-           "{$door}: takes no caller's pass: only a person's browser is admitted");
+        // A door with no caller's pass hands the guard the page's four arguments and nothing else: any fifth or sixth
+        // argument could be a pass, and FormGuard::admit() skips Cloudflare's question for ANY pass it is given
+        // (TIER2 L149 fix round: the first version of this branch passed `..., $_SERVER, null, 'anyone')`).
+        $args = $admit === false ? null : call_args($code, $admit + strlen('FormGuard::admit'));
+        ok(strpos($code, 'od9_form_caller(') === false && substr_count($code, 'FormGuard::admit(') === 1
+           && $args !== null && count($args) === 4 && preg_match('/^([\'"])[a-z][a-z0-9-]*\1$/', $args[0]) === 1
+           && strpos($args[1], '$_SESSION') === 0 && $args[2] === '$_POST' && $args[3] === '$_SERVER',
+           "{$door}: takes no caller's pass: the guard is called once, with the form, the session, the post and the server only"
+           . ($args !== null ? ' (' . count($args) . ' arguments)' : ''));
+        // ...and the function around that call cannot leave before it.
+        $fn = $admit === false ? false : strrpos(substr($code, 0, $admit), 'function');
+        $before = $fn === false ? '' : substr($code, $fn, $admit - $fn);
+        ok($fn !== false && preg_match('/\b(return|exit|die)\b/', $before) !== 1,
+           "{$door}: nothing returns or exits before the guard is asked");
     } else {
         ok(preg_match('/FormGuard::admit\([^;]*od9_form_caller\(\s*\[\s*' . $d['pass'] . '\s*\]/s', $code) === 1,
            "{$door}: the only pass it takes is its own caller's ({$d['pass']}), checked inside the guard's call");

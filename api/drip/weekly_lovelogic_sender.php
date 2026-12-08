@@ -96,6 +96,8 @@ if (!file_exists($_layoutLib)) $_layoutLib = __DIR__ . '/includes/email_layout.p
 require_once $_layoutLib;
 // The signed unsubscribe link and its List-Unsubscribe header (TIER2 L149): the only builder of the link.
 require_once dirname($_layoutLib) . '/unsubscribe_link.php';
+// od9_drip_leftover_tokens(): a mail with a token left in it is refused, as the drip sender refuses one.
+require_once dirname($_layoutLib) . '/drip_welcome.php';
 
 // ---- CLI args ----
 $opts = getopt('', ['week::', 'dry-run', 'test-email::', 'preview::']);
@@ -215,6 +217,17 @@ foreach ($recipients as $r) {
         continue;
     }
     $personalized = personalize($html, $r);
+    // A token left in the mail is never sent (TIER2 L149 fix round): the layout's footer link is the
+    // {{unsubscribe_url}} token, and a mail whose personalize() missed it would carry no working way out. The
+    // same refusal as the drip sender's (od9_drip_leftover_tokens, includes/drip_welcome.php).
+    $left = od9_drip_leftover_tokens($personalized);
+    if ($left) {
+        $failed++;
+        $why = 'unresolved token(s): {{' . implode('}}, {{', $left) . '}}';
+        fwrite(STDERR, "[broadcast] REFUSED one send: {$why}\n");
+        if (!$testEmail) logSend($pdo, $r['email'], $subject, $campaign, 'failed', $why);
+        continue;
+    }
     // od9_send_mail supplies List-Unsubscribe-Post, X-Mailer, and Message-ID
     // itself, and handles SMTP+DKIM (prod) / Mailtrap capture (local).
     $unsub = od9_unsubscribe_header($r['email']);

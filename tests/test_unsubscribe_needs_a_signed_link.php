@@ -86,6 +86,13 @@ ok(od9_unsubscribe_key($tmp . '/absent.config.php') === '', 'key: no environment
 ok(od9_unsubscribe_key($keyFile) === TEST_KEY, 'key: loaded from its file when the environment has none');
 putenv('OD9_UNSUBSCRIBE_KEY');
 ok(od9_unsubscribe_key($shortFile) === '', 'key: one shorter than ' . OD9_UNSUBSCRIBE_KEY_MIN . ' characters is no key');
+// The edge, pinned: 31 characters is no key, 32 is a key (secret.sh generate makes 64).
+foreach ([31 => '', 32 => str_repeat('k', 32)] as $n => $want) {
+    $f = $tmp . "/edge{$n}.config.php";
+    file_put_contents($f, "<?php\nputenv('OD9_UNSUBSCRIBE_KEY=" . str_repeat('k', $n) . "');\n");
+    putenv('OD9_UNSUBSCRIBE_KEY');
+    ok(OD9_UNSUBSCRIBE_KEY_MIN === 32 && od9_unsubscribe_key($f) === $want, "key: {$n} characters " . ($want === '' ? 'is no key' : 'is a key'));
+}
 putenv('OD9_UNSUBSCRIBE_KEY=' . TEST_KEY);
 
 $url = od9_unsubscribe_url('sam+od9@example.com', TEST_KEY);
@@ -98,6 +105,15 @@ ok(od9_unsubscribe_url('sam@example.com', '') === 'https://offda9.com/unsubscrib
    'link: with no key it is the bare link, which only opens the form');
 ok(od9_unsubscribe_header('sam@example.com', TEST_KEY) === '<' . od9_unsubscribe_url('sam@example.com', TEST_KEY) . '>, <mailto:contact@offda9.com?subject=unsubscribe>',
    'header: the signed link, then the mailto');
+ok(od9_unsubscribe_header('sam@example.com', '') === '<mailto:contact@offda9.com?subject=unsubscribe>',
+   'header: with no key, the mailto alone (a bare link cannot unsubscribe)');
+require_once $root . '/includes/mail.php';
+$msgWith = _od9_build_message('a@example.com', 'S', '<p>x</p>', 'x', 'noreply@offda9.com', 'OD9', 'contact@offda9.com', od9_unsubscribe_header('a@example.com', TEST_KEY), []);
+$msgMailto = _od9_build_message('a@example.com', 'S', '<p>x</p>', 'x', 'noreply@offda9.com', 'OD9', 'contact@offda9.com', od9_unsubscribe_header('a@example.com', ''), []);
+ok(strpos($msgWith, "\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n") !== false
+   && strpos($msgMailto, "\r\nList-Unsubscribe: <mailto:contact@offda9.com?subject=unsubscribe>\r\n") !== false
+   && strpos($msgMailto, 'List-Unsubscribe-Post') === false,
+   'mail headers: one-click is offered with the signed link, and not for a mailto-only header');
 
 // ---- 2. the page's decisions -----------------------------------------------------------------------------------
 /** A fresh email_signups, shaped as the columns the page reads and writes. */
@@ -188,7 +204,8 @@ ok($res['view'] === 'done' && $res['status'] === 200 && $row === ['unsubscribed'
 ok($r->mirrored === ['fan@example.com'], 'POST, valid token: the platform mirror is told, once');
 ok($r->admits === 0 && $r->limits === 0 && $r->sent === [], 'POST, valid token: no guard asked, nothing mailed (the token is the authority)');
 $again = od9_unsubscribe_handle(['method' => 'POST', 'query' => [], 'post' => ['email' => 'fan@example.com', 'token' => $fanToken]], $r->deps());
-ok($again['view'] === 'done' && count($r->mirrored) === 1, 'POST, valid token, twice: the same answer, and the mirror is not told again');
+ok($again['view'] === 'done' && $r->mirrored === ['fan@example.com', 'fan@example.com'],
+   'POST, valid token, twice: the same answer, and the mirror is told again (a mirror that failed on the first press is repaired by the next)');
 ok(rows_of($r->pdo) === json_encode([[1, 'unsubscribed', 0], [2, 'active', 0], [3, 'unsubscribed', 0]]), 'POST, valid token: no other row changes');
 
 // The one-click POST (RFC 8058): the token in the URL, the body List-Unsubscribe=One-Click, no session, no guard.
@@ -305,6 +322,21 @@ foreach (glob($logDir . '/*') ?: [] as $f) {
 }
 rmdir($logDir);
 
+// The window fails CLOSED: a window file that cannot be opened sends nothing (the answer was already the same page).
+$r = $rig();
+file_put_contents($tmp . '/not-a-folder', 'x');
+$r->rateFile = $tmp . '/not-a-folder/unsubscribe-link-window.json';   // its folder is a file: it cannot be made
+$prevLog = ini_set('error_log', $tmp . '/php-errors.log');
+$res = od9_unsubscribe_handle(['method' => 'POST', 'query' => [], 'post' => ['action' => 'send_link', 'email' => 'fan@example.com']], $r->deps());
+$outcome = ($res['after'])();
+ini_set('error_log', (string) $prevLog);
+ok($res['view'] === 'sent' && $outcome === 'window' && $r->sent === [], 'window, its file cannot be opened: the same answer, and NO mail (fails closed)');
+ok(strpos((string) @file_get_contents($tmp . '/php-errors.log'), 'fails closed') !== false, 'window, its file cannot be opened: the error log says so');
+$prevLog = ini_set('error_log', $tmp . '/php-errors.log');
+ok(od9_form_over_limit('contact', '203.0.113.9', 5, 3600, $now, $r->rateFile) === false,
+   'the hourly limit\'s other callers still fail open (a broken counter must not silence the contact form)');
+ini_set('error_log', (string) $prevLog);
+
 // A refused guard, a refused limit, a bad address: nothing is mailed, and nothing is looked up.
 foreach (['guard' => 'the guard refuses', 'limit' => 'the limit refuses'] as $step => $what) {
     $r = $rig($step);
@@ -324,6 +356,10 @@ $prevLog = ini_set('error_log', $tmp . '/php-errors.log');
 $res = od9_unsubscribe_handle(['method' => 'POST', 'query' => [], 'post' => ['email' => 'fan@example.com', 'token' => $fanToken]], $r->deps());
 ini_set('error_log', (string) $prevLog);
 ok($res['view'] === 'error' && $res['status'] === 500 && $r->mirrored === [], 'POST, valid token, the database fails: an error page (500), no mirror');
+$prevLog = ini_set('error_log', $tmp . '/php-errors.log');
+$res = od9_unsubscribe_handle(['method' => 'POST', 'query' => ['email' => 'fan@example.com', 'token' => $fanToken], 'post' => ['List-Unsubscribe' => 'One-Click']], $r->deps());
+ini_set('error_log', (string) $prevLog);
+ok($res['status'] >= 500 && $r->mirrored === [], 'one-click POST, valid token, the database fails: a 5xx, so the mail client never shows "unsubscribed" for a write that did not happen');
 
 // ---- 3. the link mail ------------------------------------------------------------------------------------------
 $link = od9_unsubscribe_url('fan@example.com', TEST_KEY);
@@ -387,6 +423,10 @@ function builder_findings(string $path, string $code): array
     if (preg_match('/unsubscribe\.php\?email=/', $code) === 1) {
         $out[] = "{$path}: builds `unsubscribe.php?email=` itself";
     }
+    // Asking the helper with an empty key is asking it for the bare link (or a mailto-only header).
+    if (preg_match('/od9_unsubscribe_(?:url|header)\s*\((?:[^()]|\([^()]*\))*,\s*(?:\'\'|"")\s*\)/', $code) === 1) {
+        $out[] = "{$path}: asks the helper for a link with an empty key (an unsigned link)";
+    }
     // A value handed in is the helper's call, or a variable this file set from the helper's call.
     $fromHelper = static function (string $rhs, string $helper) use ($code): bool {
         if (strpos($rhs, $helper . '(') !== false) {
@@ -415,8 +455,12 @@ ok(builder_findings('x.php', "\$u = 'https://offda9.com/unsubscribe.php?email=' 
    && builder_findings('x.php', "od9_send_mail(\$to, \$s, \$h, ['list_unsubscribe' => '<https://offda9.com/u?e=' . \$e . '>']);") !== []
    && builder_findings('x.php', "\$vars['unsubscribe_url'] = 'https://example.com/u';") !== []
    && builder_findings('x.php', "od9_send_mail(\$to, \$s, \$h, ['list_unsubscribe' => od9_unsubscribe_header(\$to)]);") === []
-   && builder_findings('x.php', "\$vars['unsubscribe_url'] = od9_unsubscribe_url(\$to);") === [],
-   'builder scan detector: finds a hand-built link, a hand-built header and a hand-built unsubscribe_url, and passes the helper\'s');
+   && builder_findings('x.php', "\$vars['unsubscribe_url'] = od9_unsubscribe_url(\$to);") === []
+   && builder_findings('x.php', "\$vars['unsubscribe_url'] = od9_unsubscribe_url(\$to, '');") !== []
+   && builder_findings('x.php', "\$h = od9_unsubscribe_header(trim(\$r['email']), \"\");") !== []
+   && builder_findings('x.php', "\$h = od9_unsubscribe_header(trim(\$r['email']));") === []
+   && builder_findings('x.md', "Click https://offda9.com/unsubscribe.php?email={{EMAIL}} to leave") !== [],
+   'builder scan detector: finds a hand-built link (in PHP or a mail body), a hand-built header, a hand-built unsubscribe_url and the helper asked with an empty key, and passes the helper\'s');
 
 /** Every file the site ships or a sender runs from, found by walking the tree (a copy has no .git), secrets left out. */
 function site_files(): array
@@ -427,7 +471,7 @@ function site_files(): array
     foreach ($it as $f) {
         $p = ltrim(str_replace('\\', '/', substr($f->getPathname(), 1)), '/');
         $base = basename($p);
-        if (preg_match($skipDirs, $p) || !preg_match('/\.(php|html?|js)$/', $p)
+        if (preg_match($skipDirs, $p) || !preg_match('/\.(php|html?|js|md)$/', $p)
             || preg_match('/\.config\.php$|^\.env|^env\.php$|^config\.php$|^db\.php$/', $base)) {
             continue;
         }
@@ -437,8 +481,10 @@ function site_files(): array
     return $files;
 }
 $files = site_files();
-ok(count($files) > 150 && in_array('includes/unsubscribe_link.php', $files, true) && in_array('api/drip/sender.php', $files, true),
-   'builder scan: walks the site (' . count($files) . ' files, the helper and the drip sender among them)');
+$mdBodies = array_values(array_filter($files, static fn(string $p): bool => (bool) preg_match('#^email-templates/.*\.md$#', $p)));
+ok(count($files) > 150 && in_array('includes/unsubscribe_link.php', $files, true) && in_array('api/drip/sender.php', $files, true)
+   && $mdBodies !== [],
+   'builder scan: walks the site (' . count($files) . ' files, the helper, the drip sender and ' . count($mdBodies) . ' .md mail bodies among them)');
 $findings = [];
 $headerUsers = [];
 foreach ($files as $p) {
@@ -456,25 +502,64 @@ ok(array_diff($senders, $headerUsers) === [], 'builder scan: every sender that h
 $weekly = code_of('api/drip/weekly_lovelogic_sender.php');
 ok(preg_match("/'\{\{unsubscribe_url\}\}'\]/", $weekly) === 1 && strpos($weekly, 'od9_unsubscribe_url($r[\'email\'])') !== false,
    'weekly sender: personalize() resolves the layout\'s {{unsubscribe_url}} to the recipient\'s signed link');
+$pers = strpos($weekly, '$personalized = personalize($html, $r);');
+$leftAt = strpos($weekly, 'od9_drip_leftover_tokens($personalized)');
+$sendAt = strpos($weekly, 'od9_send_mail($r[\'email\']');
+ok($pers !== false && $leftAt !== false && $sendAt !== false && $pers < $leftAt && $leftAt < $sendAt
+   && preg_match('/if \(\$left\) \{.*\bcontinue;/s', substr($weekly, $leftAt, $sendAt - $leftAt)) === 1
+   && strpos($weekly, "require_once dirname(\$_layoutLib) . '/drip_welcome.php'") !== false,
+   'weekly sender: a mail with a token left in it (an unresolved {{unsubscribe_url}} among them) is refused before it is sent');
+
+// No script from another origin on this page: its URL can hold the address and its token.
+ok(preg_match('/\$od9_no_third_party_scripts = true;\s*include __DIR__ \. \'\/includes\/footer\.php\';/', $page) === 1,
+   'page: switches the footer\'s third-party scripts off before including it');
+if (!defined('PLAUSIBLE_DOMAIN')) {
+    define('PLAUSIBLE_DOMAIN', 'offda9.com');   // as production's config/analytics.php would, if it exists
+}
+$footerWith = (static function (bool $off): string {
+    $od9_no_third_party_scripts = $off;
+    $current_page = 'unsubscribe';
+    ob_start();
+    include 'includes/footer.php';
+    return (string) ob_get_clean();
+});
+ok(strpos($footerWith(false), 'plausible.io') !== false && strpos($footerWith(true), 'plausible.io') === false,
+   'footer: prints the analytics script on other pages, and not when the page switches it off');
 
 // ---- 5. the real page on local Apache ---------------------------------------------------------------------------
-const BASE = 'http://127.0.0.1/od9';
-/** @return array{status: int, headers: string, body: string} */
-function ask(string $method, string $path, ?string $body = null): array
+// OD9_TEST_BASE points the HTTP sections at another copy of this tree that local Apache serves (the page mutants run
+// on one: l149_page_mutants.py in the L149 fleet folder); by default, this checkout.
+define('BASE', rtrim(getenv('OD9_TEST_BASE') ?: 'http://127.0.0.1/od9', '/'));
+/**
+ * One request. $jar keeps a visitor's cookies across requests; $timeout is the whole request's limit, so a page that
+ * holds its answer behind a lock shows as a timeout (status 0).
+ *
+ * @return array{status: int, headers: string, body: string, seconds: float}
+ */
+function ask(string $method, string $path, ?string $body = null, ?string $jar = null, int $timeout = 30): array
 {
     $ch = curl_init(BASE . $path);
-    $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_FOLLOWLOCATION => false, CURLOPT_TIMEOUT => 30,
+    $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_FOLLOWLOCATION => false, CURLOPT_TIMEOUT => $timeout,
              CURLOPT_CONNECTTIMEOUT => 5, CURLOPT_CUSTOMREQUEST => $method];
     if ($body !== null) {
         $opts[CURLOPT_POSTFIELDS] = $body;
         $opts[CURLOPT_HTTPHEADER] = ['Content-Type: application/x-www-form-urlencoded'];
     }
+    if ($jar !== null) {
+        $opts[CURLOPT_COOKIEJAR] = $jar;
+        $opts[CURLOPT_COOKIEFILE] = $jar;
+    }
     curl_setopt_array($ch, $opts);
+    $t0 = microtime(true);
     $raw = curl_exec($ch);
+    $seconds = microtime(true) - $t0;
     $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $size = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
     $raw = is_string($raw) ? $raw : '';
-    return ['status' => $status, 'headers' => substr($raw, 0, $size), 'body' => substr($raw, $size)];
+    if ($raw === '') {
+        $status = 0;   // nothing came back inside the limit
+    }
+    return ['status' => $status, 'headers' => substr($raw, 0, $size), 'body' => substr($raw, $size), 'seconds' => $seconds];
 }
 putenv('OD9_UNSUBSCRIBE_KEY');
 $devKey = od9_unsubscribe_key();   // the workstation's development key, the one local Apache loads
@@ -490,11 +575,130 @@ if ($devKey !== '') {
     $confirm = ask('GET', '/unsubscribe.php' . $signed);
     ok($confirm['status'] === 200 && strpos($confirm['body'], '<form class="unsub-confirm"') !== false && strpos($confirm['body'], '<form class="unsub-form"') === false,
        'local: a signed link shows the confirm button');
+    ok(preg_match('/^Cache-Control:\s*no-store\s*$/mi', $confirm['headers']) === 1 && preg_match('/^Cache-Control:\s*no-store\s*$/mi', $bare['headers']) === 1,
+       'local: the confirm page and the form are never cached (their address holds the email, and the token)');
     $one = ask('POST', '/unsubscribe.php' . $signed, 'List-Unsubscribe=One-Click');
     ok($one['status'] === 200 && $one['body'] === '' && stripos($one['headers'], 'Set-Cookie') === false,
        'local: a signed one-click POST with no cookie answers 200, empty, and sets no cookie');
     $bad = ask('POST', '/unsubscribe.php' . $q . '&token=' . str_repeat('0', 64), 'List-Unsubscribe=One-Click');
     ok($bad['status'] === 400 && stripos($bad['headers'], 'Set-Cookie') === false, 'local: an unsigned one-click POST answers 400');
+}
+
+// ---- 6. the link form on local Apache: the answer first, then the lookup and the mail -----------------------------
+// The page's real order, its real closures and its session release, which sections 1 to 4 cannot see. The test holds
+// an exclusive lock on the link window's file, which the mail step must take before it sends: the answer has to arrive
+// while the lock is held (an after-step run first would wait on the lock and the request would time out), the mail must
+// not exist yet, and a second request in the same session must not wait either (the page closed its session before the
+// mail step). Then the lock is released and the mail appears, holding the listed address's signed link; an unlisted
+// address gets the byte-same answer and no mail. Local MAIL_DRIVER is `file`, so the mail is captured in
+// logs/mail-outbox/ and never leaves this machine.
+//
+// Clean-up (also on a failure, through a shutdown function): the test's signup row is deleted by its own address and
+// signup_source 'l149-test'; this test's keys are removed from the hourly limit's file (form 'unsubscribe' for the
+// loopback addresses) and from the link window's file (the listed address), and nothing else in either file is touched.
+// The hourly key is also removed BEFORE the posts, so earlier runs inside the hour never trip the limit.
+const LOCAL_LOGS = 'logs';
+function drop_count_keys(string $file, array $keys): void
+{
+    if (!is_file($file)) {
+        return;
+    }
+    $fh = fopen($file, 'c+');
+    if ($fh === false) {
+        return;
+    }
+    flock($fh, LOCK_EX);
+    $data = json_decode((string) stream_get_contents($fh), true);
+    if (is_array($data)) {
+        foreach ($keys as $k) {
+            unset($data[$k]);
+        }
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, (string) json_encode($data));
+        fflush($fh);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+}
+$hourKeys = array_map(static fn(string $ip): string => hash('sha256', 'od9-form-guard|unsubscribe|' . $ip), ['127.0.0.1', '::1']);
+if ($devKey !== '') {
+    require_once $root . '/config/database.php';
+    $db = getDatabaseConnection();
+    $tag = bin2hex(random_bytes(3));
+    $listed = "l149-http-listed-{$tag}@example.com";
+    $unlisted = "l149-http-unlisted-{$tag}@example.invalid";
+    $windowKey = hash('sha256', 'od9-form-guard|unsubscribe-link|' . $listed);
+    $rateFile = LOCAL_LOGS . '/form-guard-rate.json';
+    $windowFile = LOCAL_LOGS . '/unsubscribe-link-window.json';
+    $latest = LOCAL_LOGS . '/mail-outbox/_latest.eml';
+    $jars = [];
+    register_shutdown_function(static function () use ($db, $listed, $rateFile, $windowFile, $hourKeys, $windowKey, &$jars): void {
+        $db->prepare("DELETE FROM email_signups WHERE email = ? AND signup_source = 'l149-test'")->execute([$listed]);
+        drop_count_keys($rateFile, $hourKeys);
+        drop_count_keys($windowFile, [$windowKey]);
+        foreach ($jars as $j) {
+            @unlink($j);
+        }
+    });
+    $db->prepare("INSERT INTO email_signups (email, first_name, last_name, signup_source, ip_address, referrer_url,
+                  is_verified, email_opt_in, status, verification_token, discord_user_id, created_at)
+                  VALUES (?, 'L149', '', 'l149-test', '127.0.0.1', '', 1, 1, 'active', NULL, NULL, NOW())")->execute([$listed]);
+    drop_count_keys($rateFile, $hourKeys);
+
+    /** A visitor loads the form, waits out the guard's minimum, and posts $address; the answer is returned. */
+    $post = static function (string $address, ?string &$jarOut = null) use (&$jars): array {
+        $jar = (string) tempnam(sys_get_temp_dir(), 'l149');
+        $jars[] = $jar;
+        $jarOut = $jar;
+        $page = ask('GET', '/unsubscribe.php', null, $jar);
+        $proof = preg_match('/name="fg_proof" value="" data-fg="([0-9a-f]{32})"/', $page['body'], $m) === 1 ? $m[1] : '';
+        usleep(3_300_000);   // past FormGuard::MIN_SECONDS (3)
+        return ask('POST', '/unsubscribe.php', http_build_query(['action' => 'send_link', 'email' => $address, 'fg_ref' => '', 'fg_proof' => $proof]), $jar, 8);
+    };
+    $mailState = static fn(): string => is_file($latest) ? (string) md5_file($latest) . '@' . filemtime($latest) : 'none';
+
+    if (!is_dir(LOCAL_LOGS)) {
+        mkdir(LOCAL_LOGS, 0775, true);
+    }
+    $lock = fopen($windowFile, 'c+');
+    $locked = $lock !== false && flock($lock, LOCK_EX);
+    ok($locked, 'local link form: the test holds the link window\'s lock (' . $windowFile . ')');
+    $before = $mailState();
+    $answer = $post($listed, $jar);
+    $mailDuringLock = $mailState();
+    $second = ask('GET', '/unsubscribe.php', null, $jar, 6);
+    if ($lock !== false) {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+    ok($answer['status'] === 200 && strpos($answer['body'], 'CHECK YOUR EMAIL') !== false,
+       'local link form, a listed address: the answer arrives while the mail step is still held (' . round($answer['seconds'], 2) . ' s)');
+    ok($mailDuringLock === $before, 'local link form, a listed address: no mail exists when the answer arrives');
+    ok($second['status'] === 200 && strpos($second['body'], '<form class="unsub-form"') !== false,
+       'local link form: a second request in the same session is not held by the mail step (' . round($second['seconds'], 2) . ' s; the page closed its session first)');
+    $mail = '';
+    for ($i = 0; $i < 40 && $mailState() === $before; $i++) {
+        usleep(150_000);
+    }
+    $mail = $mailState() !== $before ? quoted_printable_decode((string) file_get_contents($latest)) : '';
+    $wantLink = 'unsubscribe.php?email=' . rawurlencode($listed) . '&token=' . od9_unsubscribe_token($listed, $devKey);
+    ok($mail !== '' && strpos($mail, "To: <{$listed}>") !== false && strpos($mail, 'Subject: Your OD9 unsubscribe link') !== false
+       && strpos($mail, $wantLink) !== false,
+       'local link form, a listed address: once the lock is released the link mail is written, to that address, with its own signed link');
+
+    $afterListed = $mailState();
+    $answerUnlisted = $post($unlisted);
+    usleep(1_500_000);
+    // Each visitor has its own session, so the signup popup's per-session proof differs; everything else must not.
+    $unproved = static fn(string $b): string => (string) preg_replace('/data-fg="[0-9a-f]{32}"/', 'data-fg="*"', $b);
+    $same = $answerUnlisted['status'] === 200 && $unproved($answerUnlisted['body']) === $unproved($answer['body']);
+    if (!$same && getenv('L149_DUMP')) {
+        file_put_contents(getenv('L149_DUMP') . '/listed.html', $answer['body']);
+        file_put_contents(getenv('L149_DUMP') . '/unlisted.html', $answerUnlisted['body']);
+    }
+    ok($same, 'local link form: the answer for an unlisted address is byte-equal to the listed one\'s (but for the popup\'s per-visitor proof)');
+    ok($mailState() === $afterListed, 'local link form, an unlisted address: no mail is written');
 }
 
 // ---- tidy ----

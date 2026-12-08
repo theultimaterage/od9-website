@@ -122,7 +122,12 @@ h1{font-family:'Orbitron',sans-serif;font-size:2.2rem;color:#fff;text-align:cent
 </div>
 <?php endif; ?>
 </div>
-<?php include __DIR__ . '/includes/footer.php'; ?>
+<?php
+// This page's address can hold the visitor's email and its token: no script from another origin runs on it (the
+// footer's analytics block honours this; the guard's Cloudflare script runs only on the form, whose link has no token).
+$od9_no_third_party_scripts = true;
+include __DIR__ . '/includes/footer.php';
+?>
 <?php if ($od9_unsub['view'] === 'form') { echo od9_form_guard_script(); } ?>
 </body>
 </html>

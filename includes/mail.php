@@ -176,7 +176,11 @@ function _od9_build_message(string $to, string $subject, string $html, string $t
     $h[] = 'MIME-Version: 1.0';
     if ($listUnsub) {
         $h[] = "List-Unsubscribe: {$listUnsub}";
-        $h[] = 'List-Unsubscribe-Post: List-Unsubscribe=One-Click';
+        // One-click (RFC 8058) is a POST to a web link; a header holding only a mailto (od9_unsubscribe_header()
+        // with no key) offers none, so a mail client never shows a button that cannot work (TIER2 L149).
+        if (preg_match('/<https:\/\//i', $listUnsub) === 1) {
+            $h[] = 'List-Unsubscribe-Post: List-Unsubscribe=One-Click';
+        }
     }
     $h[] = 'X-Mailer: OD9-Mailer/2.0';
     foreach ($extra as $k => $v) {

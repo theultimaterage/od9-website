@@ -101,8 +101,11 @@ if (file_exists($_od9_analytics_config)) {
 <?php
 // Plausible analytics tracking pixel — only emits when config/analytics.php
 // is present AND defines PLAUSIBLE_DOMAIN. Rendered as the LAST element of
-// the body so it doesn't block initial paint.
-if (defined('PLAUSIBLE_DOMAIN')):
+// the body so it doesn't block initial paint. A page whose address can hold a
+// visitor's email or a secret (unsubscribe.php: ?email=...&token=...) sets
+// $od9_no_third_party_scripts = true before including this file, so no script
+// from another origin can read its URL (TIER2 L149 fix round).
+if (defined('PLAUSIBLE_DOMAIN') && empty($od9_no_third_party_scripts)):
     $_plausible_src = defined('PLAUSIBLE_SCRIPT_URL')
         ? PLAUSIBLE_SCRIPT_URL
         : 'https://plausible.io/js/script.js';

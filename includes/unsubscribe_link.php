@@ -112,15 +112,25 @@ function od9_unsubscribe_url(string $email, ?string $key = null): string
     return $url . '&token=' . od9_unsubscribe_token($email, $key);
 }
 
-/** The List-Unsubscribe header value for $email: the signed link, then the mailto. */
+/**
+ * The List-Unsubscribe header value for $email: the signed link, then the mailto. With no key it is the mailto alone:
+ * a bare link cannot unsubscribe, so a mail client must not be offered one-click for it (includes/mail.php adds the
+ * List-Unsubscribe-Post line only when the header carries a web link).
+ */
 function od9_unsubscribe_header(string $email, ?string $key = null): string
 {
+    $key = $key ?? od9_unsubscribe_key();
+    if ($key === '') {
+        return '<' . OD9_UNSUBSCRIBE_MAILTO . '>';
+    }
     return '<' . od9_unsubscribe_url($email, $key) . '>, <' . OD9_UNSUBSCRIBE_MAILTO . '>';
 }
 
 /**
  * Unsubscribe $email: the signup row's status and opt-in, then the platform mirror. Only ever called with a verified
- * token. Returns 'done', 'already' (the row was unsubscribed before) or 'none' (no row).
+ * token. Returns 'done', 'already' (the row was unsubscribed before) or 'none' (no row). The platform mirror is told
+ * on 'already' too: it is an idempotent upsert that only logs a failure (includes/sp_audience_sync.php), so a mirror
+ * that failed on the first press is repaired by the next one instead of leaving the platform row 'active' for good.
  *
  * @param callable(string): void $mirror
  */
@@ -133,6 +143,7 @@ function od9_unsubscribe_apply(PDO $pdo, string $email, callable $mirror): strin
         return 'none';
     }
     if ($row['status'] === 'unsubscribed') {
+        $mirror(trim($email));   // again: repairs a mirror that failed on an earlier press
         return 'already';
     }
     $up = $pdo->prepare("UPDATE email_signups SET status = 'unsubscribed', email_opt_in = 0 WHERE id = ?");
@@ -148,8 +159,10 @@ function od9_unsubscribe_apply(PDO $pdo, string $email, callable $mirror): strin
  * the window. Returns 'sent', 'failed', 'not_listed' or 'window'. The window is counted by od9_form_over_limit(),
  * per hashed address (never the address), in a file of ITS OWN beside the hourly limit's (od9_unsubscribe_window_file):
  * that function prunes every key in its file to the window of whoever calls it, so in the hourly limit's file the
- * next form post anywhere on the site would cut this day-long window to an hour. A send that fails still uses the
- * window: the page has already said a link is on its way, and the mailto stays open.
+ * next form post anywhere on the site would cut this day-long window to an hour. The window fails CLOSED: a file that
+ * cannot be opened counts as over the limit, so no mail goes out (the answer the visitor already has is unchanged,
+ * so nothing is revealed). A send that fails still uses the window: the page has already said a link is on its way,
+ * and the mailto stays open.
  *
  * @param callable(string, string): bool $send the address and its signed link
  */
@@ -163,7 +176,7 @@ function od9_unsubscribe_send_link(PDO $pdo, string $email, callable $send, stri
     if (!$row || $row['status'] === 'unsubscribed') {
         return 'not_listed';
     }
-    if (od9_form_over_limit('unsubscribe-link', od9_unsubscribe_normal($email), 1, OD9_UNSUBSCRIBE_LINK_WINDOW_SECONDS, $now, $rateFile)) {
+    if (od9_form_over_limit('unsubscribe-link', od9_unsubscribe_normal($email), 1, OD9_UNSUBSCRIBE_LINK_WINDOW_SECONDS, $now, $rateFile, true)) {
         return 'window';
     }
     if (!$send(trim($email), od9_unsubscribe_url($email, $key))) {

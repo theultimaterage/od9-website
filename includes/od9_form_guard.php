@@ -255,6 +255,10 @@ function od9_form_caller(array $accepted, string $rawBody, array $server, ?strin
  * form and per hashed address (never the address), pruned to the window on every call, under an exclusive lock. A
  * file that cannot be opened lets the submission through and says so in the error log: a broken counter must not
  * silence the form. (Moved from the retired includes/FormGuard.php, 2026-10-02, with the form in the key.)
+ *
+ * $failClosed turns that around for a counter whose only job is to stop mail to someone else (the unsubscribe link
+ * mail, TIER2 L149 fix round): a file that cannot be opened counts as OVER the limit, so nothing is sent, and the
+ * error log says why.
  */
 function od9_form_over_limit(
     string $form,
@@ -262,21 +266,23 @@ function od9_form_over_limit(
     int $max = OD9_FORM_SENDS_PER_HOUR,
     int $windowSeconds = 3600,
     ?int $now = null,
-    ?string $file = null
+    ?string $file = null,
+    bool $failClosed = false
 ): bool {
     $now = $now ?? time();
     $file = $file ?? od9_form_rate_file();
     $dir = dirname($file);
+    $broken = $failClosed ? ' (fails closed: counted as over the limit)' : '';
     // silent-failure:ignore — the result is checked on the same line and logged
     if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
-        error_log('od9 form limit could not create its folder: ' . $dir);
-        return false;
+        error_log('od9 form limit could not create its folder: ' . $dir . $broken);
+        return $failClosed;
     }
     // silent-failure:ignore — checked below, and logged with its cause
     $fh = @fopen($file, 'c+');
     if ($fh === false) {
-        error_log('od9 form limit could not open its file: ' . $file . ' (' . (error_get_last()['message'] ?? 'no reason') . ')');
-        return false;
+        error_log('od9 form limit could not open its file: ' . $file . ' (' . (error_get_last()['message'] ?? 'no reason') . ')' . $broken);
+        return $failClosed;
     }
     try {
         flock($fh, LOCK_EX);
