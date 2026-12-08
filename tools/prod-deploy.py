@@ -239,6 +239,12 @@ else:
         if _prc == 2:
             print("=== Prose gate: the prose-craft skill is not on this machine - UNCHECKED, not clean ===",
                   flush=True)
+        elif _prc == 3:
+            # prose_check.EXIT_NO_FILTER (2026-12-08): it could not load the secret filter. Until then that was
+            # exit 2 and read as "the skill is not here", so every deploy from WSL skipped the gate in silence.
+            sys.exit("ABORT: the prose gate could not load the secret filter, so it did not judge the copy. "
+                     "Run python tools/prose_check.py --check from Windows to see why; never deploy past it "
+                     "with --skip-prose-gate without saying so in the commit.")
         elif _prc != 0:
             sys.exit("ABORT: a page or lesson reads worse than its baseline, or a new one does not "
                      "read. python tools/prose_check.py --unit <label> spells out each refusal; "

@@ -79,6 +79,27 @@ def _engine_path() -> str:
 
 
 ENGINE_PATH = _engine_path()
+
+
+def _filter_dir(home=None, mnt="/mnt/c/Users"):
+    """The folder that holds the fleet's secret_filter.py, or None. The same search as _engine_path, for the
+    same reason: the deploy runs this under WSL, where ~ is the Linux home with no .claude, and until 2026-12-08
+    the filter import looked in ~ alone, so every od9 deploy from this machine printed "the prose-craft skill is
+    not on this machine - UNCHECKED" and shipped copy nothing had judged (TIER2, found by the L149 dry runs)."""
+    import glob
+    tail = os.path.join(".claude", "skills", "tools")
+    homes = [os.path.join(home if home is not None else os.path.expanduser("~"), tail)]
+    homes += sorted(glob.glob(os.path.join(mnt, "*", tail)))
+    for d in homes:
+        if os.path.isfile(os.path.join(d, "secret_filter.py")):
+            return d
+    return None
+
+
+# Exit codes the deploy wrapper (tools/prod-deploy.py) reads: 2 = the prose engine is not on this machine
+# (UNCHECKED, the deploy goes on), 3 = the secret filter could not be loaded (the deploy REFUSES: the engine may
+# well be here, and a gate that cannot run must not read as one that had nothing to judge).
+EXIT_NO_FILTER = 3
 PROFILE = "announce"
 PAGE_DIRS = ("", "t", "callin")             # where public pages live, relative to ROOT
 LESSON_GLOB = os.path.join("curriculum", "*", "*.php")
@@ -618,6 +639,20 @@ def selftest() -> int:
              rc_written == 0 and written["bad.php"]["refusals"] == nbad and written["good.php"]["refusals"] == 0
              and written["bad.php"]["codes"] and rc_after == 0)
 
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        empty_home = os.path.join(td, "linux-home")
+        os.makedirs(empty_home)
+        win_tools = os.path.join(td, "Users", "someone", ".claude", "skills", "tools")
+        os.makedirs(win_tools)
+        case("the secret filter is not found when neither ~ nor a Windows home holds it",
+             _filter_dir(home=empty_home, mnt=os.path.join(td, "Users")) is None)
+        open(os.path.join(win_tools, "secret_filter.py"), "w").close()
+        case("under WSL (~ holds no .claude) the filter is found in the Windows home",
+             _filter_dir(home=empty_home, mnt=os.path.join(td, "Users")) == win_tools)
+    case("a filter that cannot be loaded is its own exit code, never the engine's UNCHECKED (2)",
+         EXIT_NO_FILTER not in (0, 1, 2))
+
     live = units_on_disk()
     judged_pages = [u for u in live if u[1] == "page" and u[2] is not None]
     judged_lessons = [u for u in live if u[1] == "lesson" and u[2] is not None]
@@ -629,7 +664,7 @@ def selftest() -> int:
     case("VACUITY: the walk finds at least 15 drip fragments (%d) and 30 weeklies (%d), every weekly with a Subject"
          % (len(judged_emails), len(judged_weekly)),
          len(judged_emails) >= 15 and len(judged_weekly) >= 30 and all(not u[3] for u in judged_weekly))
-    print("prose_check selftest: %d check(s), %d failure(s) (engine at %s)" % (29, len(fails), ENGINE_PATH))
+    print("prose_check selftest: %d check(s), %d failure(s) (engine at %s)" % (32, len(fails), ENGINE_PATH))
     return 1 if fails else 0
 
 
@@ -660,11 +695,15 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     # No script prints a secret (founder, 2026-11-29): the fleet filter, installed when run, never at import.
-    sys.path.insert(0, os.path.join(os.path.expanduser("~"), ".claude", "skills", "tools"))
+    # Found in ~ or, under WSL, in the Windows home (_filter_dir); not found is EXIT_NO_FILTER, which the deploy
+    # refuses, never 2, which it reads as "the engine is not on this machine" and goes on.
+    _fd = _filter_dir()
+    if _fd:
+        sys.path.insert(0, _fd)
     try:
         import secret_filter
         secret_filter.install()
     except ImportError:
         sys.stderr.write("prose_check: the secret filter could not be loaded; refusing to run unfiltered\n")
-        sys.exit(2)
+        sys.exit(EXIT_NO_FILTER)
     sys.exit(main())
