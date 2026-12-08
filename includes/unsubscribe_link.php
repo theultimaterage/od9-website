@@ -333,12 +333,12 @@ function od9_unsubscribe_card(array $res): string
             return '<h1>CHECK YOUR EMAIL</h1>'
                 . '<div class="unsub-card">'
                 . '<p>If that address is on our list, a link to unsubscribe it is on its way. Open the email and press the button; nothing changes until you do.</p>'
-                . '<p class="form-note">Nothing after a few minutes? Check your spam folder, or email ' . $mailto . ' with the subject &ldquo;unsubscribe&rdquo; from that address.</p>'
+                . '<p class="form-note">Nothing after a few minutes? Check your spam folder, or email ' . $mailto . ' with the subject &ldquo;unsubscribe&rdquo;, using that address.</p>'
                 . '</div>';
         case 'nokey':
             return '<h1>UNSUBSCRIBE</h1>'
                 . '<div class="unsub-card">'
-                . '<p>This page can&rsquo;t unsubscribe an address right now. To stop OD9&rsquo;s mail, email ' . $mailto . ' with the subject &ldquo;unsubscribe&rdquo; from the address you want removed, and we&rsquo;ll take it off the list.</p>'
+                . '<p>This page can&rsquo;t unsubscribe an address right now. To stop OD9&rsquo;s mail, email ' . $mailto . ' with the subject &ldquo;unsubscribe&rdquo;, using the address you want removed, and we&rsquo;ll take it off the list.</p>'
                 . '</div>';
         case 'error':
             return '<h1>UNSUBSCRIBE</h1>'
