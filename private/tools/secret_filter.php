@@ -80,6 +80,9 @@ final class SecretFilter
         'passed', 'fail', 'failed', 'error', 'errors', 'skipped', 'warn', 'warning', 'clean', 'found', 'healthy',
         'broken', 'refused', 'allowed', 'blocked'];
     const SUFFIXES = ['apikey', 'secret', 'token', 'password', 'passwd', 'privatekey', 'accesskey'];
+    // the commit gate's COUNT_WORDS, word for word (secret_filter.py's _COUNT_WORDS says why)
+    const COUNT_WORDS = ['tokens', 'count', 'counts', 'limit', 'budget', 'length', 'len', 'size', 'max', 'min', 'ttl',
+        'timeout', 'retries', 'seconds', 'secs', 'minutes', 'hours', 'days', 'rounds', 'bits'];
     const FILE_EXT = 'py|pyw|php|js|mjs|ts|tsx|jsx|json|jsonl|md|txt|log|sh|bash|ps1|yml|yaml|sql|html?|css|xml|ini'
         . '|cfg|toml|rb|go|rs|java|kt|c|h|cpp|hpp|cs|bat|cmd|csv|lock|snapshot';
 
@@ -103,7 +106,9 @@ final class SecretFilter
         // written beside _ARITH, _verdict_prose and _is_structure_opener in secret_filter.py.
         'arith' => ['\A\$\(\([A-Za-z0-9_$+\-*/%<>=!&|^~?:, \t]*\)\)\z', ''],
         'arith_word' => ['\A\$\(\([A-Za-z0-9_$+\-*/%<>=!&|^~?:, \t]*\)\)(?![^{S};|&])', ''],
-        'verdict_lead' => ['\A[ \t]*\z', ''],
+        // TIER2 L306: the verdict's lead may hold ONE lower-case label word (selftest PASS: ...) that names no secret
+        // (verdictLead() asks nameKind); the reasons and the residue are beside _VERDICT_LEAD in secret_filter.py
+        'verdict_lead' => ['\A[ \t]*(?:(?P<label>[a-z][a-z0-9]*(?:[_\-][a-z0-9]+)*)[ \t]+)?\z', ''],
         'verdict_word' => ['\A[("\']*' . self::VERDICT_PIECE . '(?:[-\'/]' . self::VERDICT_PIECE . ')*(?:\(s\))?[.,;:!?)"\']*\z', ''],
         'verdict_punct' => ['\A(?:-{1,2}|&|/)\z', ''],
         'verdict_masked' => ['\A[("\']*<redacted:[a-z-]+>[.,;:!?)"\']*\z', ''],
@@ -112,15 +117,27 @@ final class SecretFilter
         'dash_split' => ['[-_]', ''],
         'safe_urls' => ['https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9\-]+', ''],
         'url_password' => ['((?<![{W}])[a-z][a-z0-9+.\-]*://[^/{S}:@]+:)([^@{S}/]+)(?=@)', ''],
-        'webhook' => ['(discord(?:app)?\.com/api/webhooks/{D}+/)([A-Za-z0-9_\-]{8,})', 'i'],
-        'curl_user' => ['((?<![A-Za-z0-9\-])(?:-u|--user)[{S}]+[\'"]?[^:{S}\'"]+:)([^{S}\'"]+)', ''],
+        'webhook' => ['(discord(?:app)?\.com/api(?:/v{D}+)?/webhooks/{D}+/)([A-Za-z0-9_\-]{8,})', 'i'],
+        // TIER2 L293: curl's user flags in every spelling the commit gate refuses (-u and -U spaced or glued, the letter
+        // ending a group of short flags, --user and --proxy-user with a space or =); a glued one only on a line that
+        // names curl (lineRules asks curl_line). curl's manual, the reasons and the residue are beside _CURL_USER there.
+        'curl_user' => ['((?<![A-Za-z0-9\-])(?:-[A-Za-z]{0,6}[uU][{S}]+|--(?:proxy-)?user(?:[{S}]+|=))[\'"]?[^:{S}\'"]+:)'
+            . '([^{S}\'"]+)', ''],
+        'curl_glued' => ['((?<![A-Za-z0-9\-])-[A-Za-z]{0,6}[uU][\'"]?[^:{S}\'"]+:)([^{S}\'"]+)', ''],
+        'curl_line' => ['(?<![{W}])curl(?![{W}])(?!-password>)', 'i'],   // the mask tag is not the word (see Python)
         'bearer' => ['((?<![{W}])(?:[Bb]earer|BEARER)[{S}]+)([A-Za-z0-9._~+/=\-]{12,})', ''],
         'basic' => ['((?<![{W}])(?:[Bb]asic|BASIC)[{S}]+)([A-Za-z0-9+/]{12,}={0,2})', ''],
         'define' => ['(define\([{S}]*([\'"])(?P<name>[A-Za-z_][A-Za-z0-9_]*)\2[{S}]*,[{S}]*)'
             . '(?P<val>\'(?:\x5c.|[^\'\x5c\n])*\'|"(?:\x5c.|[^"\x5c\n])*"|[\'"][^\n]*)', ''],
         'setenv' => ['((?<![{W}])SetEnv[{S}]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[{S}]+)'
             . '(?P<val>"(?:\x5c.|[^"\x5c\n])*"|[^\n]+)', ''],
-        'assign' => ['(?<![A-Za-z0-9_.\-])(?P<q>["\']?)(?P<name>[A-Za-z_][A-Za-z0-9_.\-]{0,80})(?P=q)'
+        // TIER2 L291: Go's typed declaration (var NAME TYPE = value) and a quoted name assigned through a subscript
+        // (conf['NAME'] = value, the open/conditional part of assign); the reasons and the residue are beside _GO_DECL
+        // and _ASSIGN_HEAD in secret_filter.py
+        'go_decl' => ['((?<![{W}])(?:var|const)[{S}]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[{S}]+[A-Za-z_*\[][A-Za-z0-9_.*\[\]]*'
+            . '[{S}]*=(?![=>~])[{S}]*)(?P<val>"(?:\x5c.|[^"\x5c\n])*"|[^\n]+)', ''],
+        'assign' => ['(?<![A-Za-z0-9_.\-])(?P<open>(?<=\[))?(?P<q>["\']?)(?P<name>[A-Za-z_][A-Za-z0-9_.\-]{0,80})(?P=q)'
+            . '(?(<open>)(?<=["\'])\](?=[{S}]*=(?![=>~]))|)'
             . '(?P<sep>[{S}]*(?:=>|:=|(?<![=!<>])=(?![=>~])|:(?![:/\x5c]))[{S}]*)', ''],
         'query_value' => ['\G[^&#{S}]*', ''],
         'file_name' => ['\.(?:' . self::FILE_EXT . ')$', 'i'],
@@ -131,10 +148,17 @@ final class SecretFilter
         'netrc' => ['((?<![^{S}])(?:(?:machine|login|account)[{S}]+' . self::NETRC_WORD . '|default)[{S}]+password[{S}]+)('
             . self::NETRC_WORD . ')', ''],
         'netrc_alone' => ['^([{S}]*password[{S}]+)(?![a-z]+[{S}]*$)(' . self::NETRC_WORD . ')(?=[{S}]*$)', ''],
-        'mysql_password' => ['((?<![A-Za-z0-9_.\-])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mariadb'
-            . '|mariadb-dump)(?:\.exe)?(?![A-Za-z0-9_\-])[^|;&\n]*?(?<![^{S}])-p)'
+        'mysql_password' => ['((?<![A-Za-z0-9_.\-])(?i:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap|mariadb'
+            . '|mariadb-dump)(?i:\.exe)?(?![A-Za-z0-9_\-])[^|;&\n]*?(?<![^{S}])-p)'
             . '(?![\'"]?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[\'"]?(?![^{S}]))'
             . '("(?:\x5c.|[^"\x5c\n])*"|\'[^\'\n]*\'|[^{S}"\'|;&][^{S}|;&]*)', ''],
+        // TIER2 L290's reverse parity (2026-12-09): a -p of eight or more off the client's command on a line that names a
+        // client, and two or more digits after a strong secret-named flag; the reasons and residues are beside
+        // _MYSQL_ANYWHERE and _COUNT_WORDS in secret_filter.py
+        'mysql_line' => ['(?<![{W}])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap|mariadb'
+            . '|mariadb-dump)(?![{W}])(?!-password>)', 'i'],
+        'mysql_anywhere' => ['((?:^|(?<=[{S}]))-p[\'"]?)([^{S}\'"]{8,})', ''],
+        'flag_digits' => ['\A{D}{2,}\z', ''],
         'scheme' => ['\A(?:bearer|basic|token|digest|bot)[{S}]+', 'i'],
         'ws_run' => ['[{S}]+', ''],
         'strip' => ['\A[{S}]+|[{S}]+\z', ''],
@@ -155,7 +179,7 @@ final class SecretFilter
         ['(?<![{W}])(?:AKIA|ASIA)[A-Z0-9]{16}(?![{W}])', 'aws'],
         ['(?<![{W}])AIza[0-9A-Za-z_\-]{30,}', 'google'],
         ['(?<![{W}])ya29\.[0-9A-Za-z_\-]{20,}', 'google'],
-        ['(?<![{W}])(?:EAAA|sq0atp-|sq0csp-|sq0idp-)[A-Za-z0-9_\-]{20,}', 'square'],
+        ['(?<![{W}])(?:EAAA|sq0atp-|sq0csp-|sq0csb-|sq0idp-)[A-Za-z0-9_\-]{20,}', 'square'],
         ['(?<![{W}])EAA[A-Za-z0-9]{20,}', 'meta'],
         ['(?<![{W}])x(?:key|smtp)sib-[A-Za-z0-9\-]{20,}', 'brevo'],
         ['(?<![{W}])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}', 'sendgrid'],
@@ -164,7 +188,9 @@ final class SecretFilter
         ['(?<![{W}])r8_[A-Za-z0-9]{20,}', 'replicate'],
         ['(?<![{W}])hf_[A-Za-z0-9]{20,}', 'huggingface'],
         ['(?<![{W}])npm_[A-Za-z0-9]{30,}', 'npm'],
-        ['(?<![{W}])[MNO][A-Za-z{DC}_\-]{23,27}\.[A-Za-z{DC}_\-]{6}\.[A-Za-z{DC}_\-]{27,}', 'discord-bot'],
+        // a 23-character first part only when it is the base64 of a 17-digit id (TIER2 L293; why, beside _PREFIXES there)
+        ['(?<![{W}])(?:[MNO][A-Za-z{DC}_\-]{23,27}|(?:[MNO][DTjz][AEIMQUYcgk][wxyz0-5]){5}[MNO][DTjz][A-Za-n])'
+            . '\.[A-Za-z{DC}_\-]{6}\.[A-Za-z{DC}_\-]{27,}', 'discord-bot'],
         ['(?<![{W}])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}', 'jwt'],
     ];
 
@@ -432,6 +458,17 @@ final class SecretFilter
         return false;
     }
 
+    /** The verdict's lead (TIER2 L306): $text, what stands before PASS, is spaces or tabs and at most one lower-case
+     *  label word that names no secret. */
+    private static function verdictLead(string $text): bool
+    {
+        if (!self::is('verdict_lead', $text, $m)) {
+            return false;
+        }
+        $label = (string) ($m['label'] ?? '');
+        return $label === '' || self::nameKind($label) === null;
+    }
+
     /** The verdict word (TIER2 L245): $val, the text after a line-leading PASS:, is five or more plain words. */
     private static function verdictProse(string $val): bool
     {
@@ -500,7 +537,7 @@ final class SecretFilter
             $closed = $q !== '' && strlen($val) >= 2 && str_ends_with($val, $q);
             $inner = $closed ? (string) substr($val, 1, -1) : (string) substr($val, strlen($q));
             if ($q === '' && (self::structureOpener($val) || ($name === 'PASS' && $m['q'][0] === ''
-                    && str_starts_with($m['sep'][0], ':') && self::is('verdict_lead', (string) substr($s, 0, $start))
+                    && str_starts_with($m['sep'][0], ':') && self::verdictLead((string) substr($s, 0, $start))
                     && self::verdictProse($val)))) {
                 $scan = $vstart;   // a structure opener, or the verdict word's PASS head: the rest of the line is judged on
                 continue;
@@ -604,6 +641,8 @@ final class SecretFilter
 
     private static function lineRules(string $s, ?array &$found): string
     {
+        $namesCurl = self::is('curl_line', $s);   // the line as it came (TIER2 L293): why, beside _CURL_LINE there
+        $namesMysql = self::is('mysql_line', $s);   // the same, for mysql_anywhere (TIER2 L290's reverse parity)
         foreach (self::envSecretValues() as $v) {
             if ($v !== '' && str_contains($s, $v)) {
                 $s = str_replace($v, sprintf(self::MASK, 'env'), $s);
@@ -611,8 +650,15 @@ final class SecretFilter
             }
         }
         foreach ([['url_password', 'url-password'], ['webhook', 'webhook'], ['curl_user', 'curl-password'],
-                  ['bearer', 'bearer'], ['basic', 'basic-auth'],
-                  ['netrc', 'netrc'], ['netrc_alone', 'netrc'], ['mysql_password', 'mysql-password']] as [$key, $tag]) {
+                  ['curl_glued', 'curl-password'], ['bearer', 'bearer'], ['basic', 'basic-auth'],
+                  ['netrc', 'netrc'], ['netrc_alone', 'netrc'], ['mysql_password', 'mysql-password'],
+                  ['mysql_anywhere', 'mysql-password']] as [$key, $tag]) {
+            if ($key === 'curl_glued' && !$namesCurl) {
+                continue;   // a glued user flag is read only on a line that names curl (TIER2 L293)
+            }
+            if ($key === 'mysql_anywhere' && !$namesMysql) {
+                continue;   // a -p of eight or more is read off the client's command only on a line that names a client
+            }
             $s = self::sub($key, function ($m) use ($tag, &$found) {
                 if (str_starts_with($m[2], '<redacted') || self::is('placeholder', $m[2])) {
                     return $m[0];
@@ -643,8 +689,23 @@ final class SecretFilter
         };
         $s = self::sub('define', fn($m) => $named($m, 'named'), $s);
         $s = self::sub('setenv', fn($m) => $named($m, 'named'), $s);
+        $s = self::sub('go_decl', fn($m) => $named($m, 'named'), $s);
         $s = self::maskAssignments($s, $found);
-        $s = self::sub('flag', fn($m) => $named($m, 'flag'), $s);
+        // a --name value as any named value, and two or more digits after a strong secret-named flag whose last word
+        // counts nothing (TIER2 L290's reverse parity; secret_filter.py's _flag_value)
+        $s = self::sub('flag', function ($m) use (&$found) {
+            $masked = self::maskedValue($m['name'], $m['val'], $found, 'flag');
+            if ($masked === null) {
+                [$q, $inner] = self::unquote($m['val']);
+                $parts = preg_split('/[-_]/', strtolower($m['name']));
+                if (self::is('flag_digits', $inner) && self::nameKind($m['name']) === 'strong'
+                    && !in_array((string) end($parts), self::COUNT_WORDS, true)) {
+                    self::note($found, 'flag');
+                    $masked = $q . sprintf(self::MASK, 'flag') . $q;
+                }
+            }
+            return $masked === null ? $m[0] : $m[1] . $masked;
+        }, $s);
 
         $safe = [];
         if (preg_match_all(self::set(self::$utf)['safe_urls'], $s, $mm, PREG_OFFSET_CAPTURE) === false) {
@@ -1136,9 +1197,10 @@ final class SecretFilterCli
             'a counter whose expansion holds junk that is not arithmetic' => [$j('pass=$((', 'q9@W', 'x))'), $j('q9@W', 'x')],
             'an expansion that never closes' => [$j('pass=$((', 'Hunter2abc'), 'Hunter2abc'],
             'a brace with a value after it on the same line' => [$j('"pass": {"x": "', 'Ab1Cd2', 'Ef3Gh4Ij5', '"}'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
-            // the leader's stop-1 survivors (2026-12-06): each exemption holds only where it was meant to
-            'five plain words after PASS and colon not at the line start' => [$j('note PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
-                $j('alpha bravo ', 'charlie delta echo')],
+            // the leader's stop-1 survivors (2026-12-06): each exemption holds only where it was meant to. The first pinned
+            // "PASS only at the line start"; since TIER2 L306 one label word may stand before it, so it pins the new edge
+            'five plain words after two words and PASS and colon (one label word at most)' => [
+                $j('a note PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
             'five plain words after a hash and PASS and colon' => [$j('# PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
                 $j('alpha bravo ', 'charlie delta echo')],
             'five plain words after a dash and PASS and colon' => [$j('- PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'),
@@ -1146,6 +1208,68 @@ final class SecretFilterCli
             'a random token glued after a complete expansion' => [$j('pass=$((pass+1))', 'Ab1Cd2', 'Ef3Gh4'), $j('Ab1Cd2', 'Ef3Gh4')],
             'a brace, a space and a one-line object' => [$j('"pass": { "x": "', 'Ab1Cd2', 'Ef3Gh4Ij5', '" }'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
             'a bracket, a space and a one-line list' => [$j('"pass": [ "', 'Ab1Cd2', 'Ef3Gh4Ij5', '" ]'), $j('Ab1Cd2', 'Ef3Gh4Ij5')],
+            // TIER2 L306 (2026-12-09): one lower-case label word may lead a verdict; every other lead is judged as before
+            'four plain words after a label and PASS and colon (five are needed)' => [
+                $j('selftest PA', 'SS: ', 'alpha bravo ', 'charlie delta'), $j('alpha bravo ', 'charlie delta')],
+            'a random token after a label and PASS and colon' => [$j('selftest PA', 'SS: ', 'Zz9Yy8', 'Xx7Ww6'), $j('Zz9Yy8', 'Xx7Ww6')],
+            'five plain words after a lead that is a secret name' => [
+                $j('tok', 'en PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a lead that is a bare key' => [
+                $j('key PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a lead holding an equals sign' => [
+                $j('x=1 PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a lead holding a colon' => [
+                $j('note: PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a capitalised label' => [
+                $j('Note PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after an upper-case label' => [
+                $j('DB PA', 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a label and a non-ASCII space' => [
+                $j("selftest\u{a0}PA", 'SS: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a label and a lower-case pass and colon' => [
+                $j('selftest pa', 'ss: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'five plain words after a label and a capitalised password and colon' => [
+                $j('selftest Pass', 'word: ', 'alpha bravo ', 'charlie delta echo'), $j('alpha bravo ', 'charlie delta echo')],
+            'a secret named later on a labelled verdict line' => [
+                $j('selftest PA', 'SS: the label holds on both sides, pass', 'word: Lantern'), 'Lantern'],
+            // TIER2 L293 (2026-12-09): each spelling of curl's user flags the commit gate refuses, and the 17-digit form
+            'curl -su, a bundled group' => [$j('curl -su admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl -sSu, a bundled group' => [$j('curl -sSu admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl -u glued to its user' => [$j('curl -uadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl -sSu glued to its user' => [$j('curl -sSuadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl --user= with an equals sign' => [$j('curl --user=admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl -U, the proxy user' => [$j('curl -U admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl -U glued to its user' => [$j('curl -Uadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl --proxy-user' => [$j('curl --proxy-user admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'curl --proxy-user= with an equals sign' => [$j('curl --proxy-user=admin:', 'Hq7mZ2', 'kP9wx4 https://x.test'),
+                $j('Hq7mZ2', 'kP9wx4')],
+            'CURL in capitals with a glued user' => [$j('CURL -uadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'), $j('Hq7mZ2', 'kP9wx4')],
+            'a bundled user flag on a continuation line' => [$j('  -su admin:', 'Hq7mZ2', 'kP9wx4 \\'), $j('Hq7mZ2', 'kP9wx4')],
+            'a Discord bot token for a 17-digit id' => [
+                $j('MT', 'IzNDU2', 'Nzg5MDEyMzQ1Njc', '.', 'Gh3k9L', '.', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S'),
+                $j('MT', 'IzNDU2', 'Nzg5MDEyMzQ1Njc', '.', 'Gh3k9L', '.', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S')],
+            'a Discord bot token for a 17-digit id, its last padding bits set' => [
+                $j('MT', 'IzNDU2', 'Nzg5MDEyMzQ1Njd', '.', 'Gh3k9L', '.', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S'),
+                $j('MT', 'IzNDU2', 'Nzg5MDEyMzQ1Njd', '.', 'Gh3k9L', '.', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9S')],
+            'a Square sandbox app secret' => [$j('sq0', 'csb-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op'), $j('sq0', 'csb-', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op')],
+            'mysqlslap -p' => [$j('mysqlslap -p', 'Hq7m', 'Z2 --auto-generate-sql'), $j('Hq7m', 'Z2')],
+            // TIER2 L290's reverse parity (2026-12-09): what the commit gate refuses in the mysql, flag and webhook families
+            'sshpass -p before the client word' => [$j('sshpass -p', 'Hq7m', 'Z2kP ssh h mysql db'), $j('Hq7m', 'Z2kP')],
+            'a -p after a semicolon on a mysql line' => [$j('mysql db < x.sql; x -p', 'Hq7mZ2', 'kP9w'), $j('Hq7mZ2', 'kP9w')],
+            'an upper-case MYSQL with a short -p' => [$j('MYSQL -u root -p', 'Hq7m', ' db'), 'Hq7m'],
+            'digits after a password flag' => [$j('tool --pass', 'word ', '3847', '5610'), $j('3847', '5610')],
+            'digits after a token flag with =' => [$j('tool --tok', 'en=', '3847', '5610'), $j('3847', '5610')],
+            'a webhook under /api/v10/ with a short token' => [
+                $j('https://ptb.discord.com/api/v10/web', 'hooks/123456789012345678/', 'Hq7mZ2kP'), 'Hq7mZ2kP'],
+            // TIER2 L291 (2026-12-09): Go's typed declaration and a quoted name assigned through a subscript
+            'a Go var declaration with a type' => [$j('var db', 'Pass', 'word string = "', 'Hq7mZ2', 'kP9wx4', '"'), $j('Hq7mZ2', 'kP9wx4')],
+            'a Go const declaration with a type' => [$j('const DB_', 'PASS', 'WORD string = "', 'Hq7mZ2', 'kP9wx4', '"'),
+                $j('Hq7mZ2', 'kP9wx4')],
+            'a Go declaration of a byte slice' => [$j('var api', 'Key []byte = []byte("', 'Hq7mZ2', 'kP9wx4', '")'), $j('Hq7mZ2', 'kP9wx4')],
+            'a Python subscript assignment' => [$j("conf['db_", 'pass', "word'] = '", 'Hq7mZ2', 'kP9wx4', "'"), $j('Hq7mZ2', 'kP9wx4')],
+            'a PHP subscript assignment' => [$j('$cfg["api', 'Key"] = "', 'Hq7mZ2', 'kP9wx4', '";'), $j('Hq7mZ2', 'kP9wx4')],
+            'a subscript assignment with no spaces' => [$j("env['TO", "KEN']='", 'Hq7mZ2', 'kP9wx4', "'"), $j('Hq7mZ2', 'kP9wx4')],
+            'a subscript assignment of an unquoted value' => [$j("os.environ['API_", "KEY'] = ", 'Hq7mZ2', 'kP9wx4'), $j('Hq7mZ2', 'kP9wx4')],
         ];
         foreach ($vendor as $kind => $value) {
             $out = secret_filter_redact($j('found ', $value, ' in the output'));
@@ -1171,10 +1295,26 @@ final class SecretFilterCli
                 $j('machine x.test login rage pass', 'word <redacted:netrc>')],
             'a .netrc password alone' => [$j('pass', 'word Hunter2abc  '), $j('pass', 'word <redacted:netrc>  ')],
             'mysql -p' => [$j('mysql -uroot -p', 'hunter2abc dbname'), 'mysql -uroot -p<redacted:mysql-password> dbname'],
+            // TIER2 L306's own short example, L293's glued spelling, L291's two forms: the value alone, the rest kept
+            'one word after a label and PASS and colon' => [$j('selftest PA', 'SS: x'), $j('selftest PA', 'SS: <redacted:named>')],
+            'a glued curl user' => [$j('curl -uadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'),
+                $j('curl -uadmin:', '<redacted:curl-password> https://x.test')],
+            'a Go typed declaration' => [$j('var db', 'Pass', 'word string = "', 'Hq7mZ2', 'kP9wx4', '" // db'),
+                $j('var db', 'Pass', 'word string = "<redacted:named>" // db')],
+            'a subscript assignment' => [$j("conf['db_", 'pass', "word'] = '", 'Hq7mZ2', 'kP9wx4', "'  # db"),
+                $j("conf['db_", 'pass', "word'] = '<redacted:named>'  # db")],
+            // this filter's own curl mask tag is not the word curl: glued text after it on a line that names no curl
+            // (the tag is joined apart: the commit gate reads the word curl inside it too, and would refuse this line)
+            'a spaced curl user, then glued C++ text, on a line that names no curl' => [
+                $j('x -u admin:', 'Hq7mZ2', 'kP9wx4 c = -juce::jmin(a, b)'),
+                $j('x -u admin:', '<redacted:cu', 'rl-password> c = -juce::jmin(a, b)')],
         ];
+        $twice = true;
         foreach ($hard as $name => [$line, $want]) {
             $check("$name is masked whole", secret_filter_redact($line) === $want);
+            $twice = $twice && secret_filter_redact(secret_filter_redact($line)) === $want;
         }
+        $check('the curl mask tag left by a first pass does not make a second pass read glued text (twice is once)', $twice);
         // TIER2 L240: labelled personal numbers, each joined at run time (no file may hold a labelled number)
         $personal = [
             'bank account number' => [$j('Bank Acc', 'ount #: '), $j('40021', '-77')],
@@ -1279,6 +1419,41 @@ final class SecretFilterCli
             '  "tokens": [',
             '    "pass_history": [',
             'SECRETS = {',
+            // TIER2 L306: a checker's verdict under its label, and the stated residue (five plain words after a label
+            // print); L293: the look-alikes of curl's user flags and a dotted name with a 23-letter first part; L291: the
+            // shapes beside the Go declaration and the subscript (the reasons are beside the same list in the Python)
+            '       selftest PASS: a 403 is the refusal, and a served control is clean',
+            "selftest PASS: an inline script under script-src 'none' is a violation",
+            $j('selftest PA', 'SS: alpha bravo charlie delta echo'),
+            "\tself-test_x\tPASS: every check is registered and none is skipped",
+            'const float c = -juce::jmin(MAX_CUT, x);',
+            'git push -u origin HEAD:main',
+            'curl -sS https://x.invalid/a:b -o out.txt',
+            $j('curl -su ', '"$API_USER:$API_PW" https://x.test'),
+            $j('curl -uadmin:', '$PW https://x.test'),
+            $j('MyVeryLong', 'ClassNameForT.format.some_really_long_function_name'),
+            'var tokenCount int = 0',
+            'const tokenTTL time.Duration = 5',
+            $j('var pass', 'word string'),
+            $j('var tok', 'en string = ""'),
+            $j('if tok', 'en == "abc" {'),
+            "counts['pass'] = 0",
+            "row['session_id'] = sid",
+            $j("if env['TO", "KEN'] == expected:"),
+            $j("value = conf['pass", "word']"),
+            $j("conf['pass", "word'] = None"),
+            $j('cache[pass', 'word] = hashed'),
+            // TIER2 L290's reverse parity: the look-alikes of the mysql, flag and webhook widenings (the reasons are
+            // beside the same list in the Python)
+            'cp -pR a b; mysql db',
+            'x -pthread y; mysql db',
+            'gcc -pedantic-errors x.c',
+            $j('<redacted:my', 'sql-password> then gcc -pedantic-errors x.c'),
+            'docker run -p 3306:3306 mysql:8',
+            'llm --max-tokens 4096',
+            'tool --token-budget 5000 --auth-retries 10',
+            $j('tool --pass', 'word 7'),
+            'MySQL -p prompts for it',
             // TIER2 L240's look-alikes (sensitive_data.py's own false-positive list)
             $j('Sandbox test ca', "rd: 4111 1111", " 1111 1111 (Square's published value)"),
             'the routing table for /api/v1', 'account settings page, account number format',
