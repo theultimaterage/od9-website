@@ -46,6 +46,8 @@ Usage:
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import os
 import re
 import subprocess
@@ -81,7 +83,11 @@ SECRET_WORD = re.compile(SECRET_WORDS, re.I)
 #   Added after the first old-against-new run over every tracked fleet file: TOKENIZE (an SQLite
 #   FTS option, tokenize='porter unicode61', in the bot) and PASSES ("bulk passes:" in a manifesto
 #   tool's comment).
-ENGLISH_WORDS = re.compile(r"PASSED|PASSES|(?:BY|COM)PASS(?!W(?:OR)?D)|TOKENI[SZ]E", re.I)
+#   Added with the L291 quoted-key form (2026-12-09), whose design measurement met them as JSON and PHP keys:
+#   PASSAGE and PASSAGES (the manifesto's evidence files, "passage": "<a quoted source passage>", over 600 lines) and
+#   PASSING (od9-web's scorecard data, 'passing' => '<a sentence>'). A secret word elsewhere in the same name is still
+#   read (passage_password, passingToken).
+ENGLISH_WORDS = re.compile(r"PASSED|PASSES|(?:BY|COM)PASS(?!W(?:OR)?D)|TOKENI[SZ]E|PASSAGES?|PASSING", re.I)
 
 
 def names_a_secret(name: str) -> bool:
@@ -94,17 +100,84 @@ def names_a_secret(name: str) -> bool:
 # Now the value shapes always apply there, and the name rules apply with the placeholder
 # exemptions every file gets (an empty value, your-..., changeme, <...>, ${...}).
 
-PLACEHOLDER = re.compile(
+# A value that only stands for one is judged WHOLE, never by a piece inside it (band cc2's fix round, 2026-12-09, the
+# review's BUG-1). Until then PLACEHOLDER was searched anywhere in the value (_PH_PIECE below, the old text unchanged),
+# so a real value that merely held a listed piece passed in every rule that asks it (the name rules since 2026-08-12,
+# the seven L290 families, the L291 forms): a generated password holding a brace, a human one holding 123456, mock,
+# sample or test (the review let 3,841 of 20,000 random 16-character passwords over letters, digits and 25 symbols go,
+# 3,296 by the brace alone). Now a value is a placeholder only when it holds one of those pieces AND it is WHOLLY one
+# of the forms below (anchored at both ends; callers strip it), so this gate lets go a subset of what the gate at
+# 42c1765 let go and nothing it refused. Each form has a selftest case on both sides:
+#  * an expression standing for a value: a variable ($NAME, $1, $name->field, $NAME['key'], $env:NAME, and a path
+#    under one, $HOME/.a), ${...}, a command substitution $(...) or `...` (a rule's value may stop inside one), $((...)),
+#    Apache's %{...}, a template slot {name} or {{ name }}, anything in angle brackets (<value>), and an environment
+#    read (getenv(...), os.environ[...], os.getenv(...), process.env.NAME);
+#  * an elided value: an ellipsis with at most twelve characters on either side (sk-..., EAAG...xyz);
+#  * none or null;
+#  * a phrase: words joined by - _ or . (no space: a passphrase is words joined by spaces), each word in ONE case
+#    (lower case, UPPER case or Capitalised, digits allowed, never a mixed run such as Hq7mZ2), one of them a
+#    placeholder word, digits allowed after it: your, example(s), placeholder, replace, todo, dummy, sample, fake,
+#    mock, test(ing), unused, generate(d), xxx..., abc123, deadbeef, 123456..., changeme or change-me, match-the,
+#    not-a-real (sq0csp-test-secret in SquareOAuthTest.php, unused-for-oauth in the engine's SquareOAuth.php,
+#    your-password-here); "my" only as the first word (my-password); example, fake, mock, dummy, sample and test also
+#    opening a camelCase word whose other humps are a capital and two or more lower-case letters (testPassword).
+# Residue: a real value that holds a listed piece and is written whole in one of these forms: a variable or template
+# expression, an elided value of at most 27 characters, none or null, a phrase of one-case words joined by - _ or .
+# one of which is a placeholder word, or a placeholder word opening a camelCase word of dictionary humps. A value that
+# merely holds a brace, 123456, mock, sample or test among other characters is judged as a value.
+_PH_PIECE = re.compile(
     r"(?:^$|^\$|^`|your[_-]|^my[_-]|generate|match[_-]the|change[_-]?me|example|placeholder"
     r"|replace|todo|^xxx|dummy|sample|fake|^none$|^null$|getenv|\$_ENV|\$_SERVER|\$GLOBALS"
     r"|\$\{|\$\(|process\.env|os\.environ|<.+>|\.\.\.|\{|^test|mock|abc123|deadbeef|123456"
-    # `^test` is anchored, so it missed sq0csp-test-secret in SquareOAuthTest.php — a
-    # fixture the gate would have blocked every commit to. Match test/fake markers
-    # anywhere in the value, which is where they actually appear in seeded credentials.
     r"|[-_]test[-_]|test[-_]secret|[-_]fake[-_]|not[-_]a[-_]real"
-    # A value that says it is not used (the engine's SquareOAuth.php hands the SDK a required token
-    # argument on the OAuth path, where no access token exists). TIER2 L49's first old-against-new run.
     r"|^unused[-_])", re.I)
+_PH_WORD = (r"(?i:your|examples?|placeholder|replace|todo|dummy|sample|fake|mock|test(?:ing)?|unused|generated?|x{3,}"
+            r"|abc123|deadbeef|1234567?8?9?0?|change[-_.]?me|match[-_.]the|not[-_.]a[-_.]real)[0-9]*")
+_PH_CAMEL = r"(?i:example|fake|mock|dummy|sample|test)(?:[A-Z][a-z]{2,})+[0-9]*"
+_PH_ONE_CASE = r"(?:[a-z0-9]+|[A-Z][A-Z0-9]*|[A-Z][0-9]*[a-z][a-z0-9]*)"
+_PH_PHRASE = (r"(?:" + _PH_ONE_CASE + r"[-_.])*(?:" + _PH_WORD + r"|" + _PH_CAMEL + r")(?:[-_.]" + _PH_ONE_CASE + r")*"
+              r"|(?i:my)[-_.]" + _PH_ONE_CASE + r"(?:[-_.]" + _PH_ONE_CASE + r")*")
+_PH_VAR = r"\$(?:[A-Za-z_]\w*(?::[A-Za-z_]\w*)?|[0-9@*#?!$-])(?:->\w+|::\w+|\.\w+|\[[^\]\n]*\]|\(\))*(?:/\S*)?"
+# Three more, each keyed to a false positive the fix round's design differential met once the pieces were gone: a
+# shell array opening with an expansion (zsh's local -a line_tokens=(${(z)line}) in fresh-stream-center), a regular
+# expression for a token, a character class with a count in an optional group (([0-9a-f]{64}) in ftb-site's cart check),
+# and, after any form, closing punctuation a rule's value class takes from the sentence around it (-p<value>, and
+# -p<value>` in the filter's PHP twins, TIER2 and the notes), as CURL_WORD allows. A bcrypt hash under a secret name is
+# left to the bcrypt shape (BCRYPT_VALUE, in scan()).
+_PH_EXPANSION = r"(?:\$\{[^{}\n]*\}|\$[A-Za-z_]\w*)"
+_PH_FORMS = re.compile(
+    r"^(?:"
+    r"|" + _PH_VAR +
+    r"|\$\{[^{}\n]*\}(?:/\S*)?"
+    r"|\$\(\([^()\n]*\)\)|\$\([^()\n]*\)?"
+    r"|`[^`\n]*`?"
+    r"|%\{[^{}\n]*\}"
+    r"|\{\{[^{}\n]*\}\}|\{[^{}\n]*\}"
+    r"|<[^<>\n]*>"
+    r"|(?:os\.(?:environ|getenv)|getenv|process\.env)\s*[\[(.].*"
+    r"|[\w+/=-]{0,12}\.\.\.[\w+/=-]{0,12}"
+    r"|(?i:none|null)"
+    r"|\(" + _PH_EXPANSION + r"\)?"
+    r"|\(?\[[^\]\n]+\](?:\{\d+(?:,\d*)?\}|[+*])\)?"
+    r"|" + _PH_PHRASE +
+    r")[).,;:`]*$")
+
+
+class _Placeholder:
+    """PLACEHOLDER.search(value): the match of the anchored forms when the WHOLE value is one of them and it holds a
+    piece the gate at 42c1765 searched for (so nothing that gate refused is let go); None otherwise. The forms are tried
+    first: they fail at once on most real values."""
+    @staticmethod
+    def search(value: str):
+        m = _PH_FORMS.match(value)
+        return m if m and _PH_PIECE.search(value) else None
+
+
+PLACEHOLDER = _Placeholder()
+# A bcrypt hash is a one-way hash, judged by its own shape in UNIVERSAL (refused outside fixture paths, as the HASH_ONLY
+# note says); the name rules leave a value that is wholly one to it. Until the fix round the substring ^$ did that by
+# accident for ANY value opening with $ (three hashes under password_hash in shared-platform's sync-snapshot.json).
+BCRYPT_VALUE = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
 
 # A string annotation in a Python signature (a def whose secret-named parameter is annotated with
 # the quoted union bool | None, in NCZ's preflight.py) is a type, not a value: a union of dotted names, or Optional[...]. Only on a line that starts a def.
@@ -125,6 +198,21 @@ DEF_LINE = re.compile(r"^\s*(?:async\s+)?def\s")
 # catch. A hash in ordinary application code still blocks; only fixture paths are exempt.
 FIXTURE_PATH = re.compile(
     r"(?:^|/)(?:tests?|fixtures?|seeds?|__tests__)/|(?:^|/)seed[^/]*\.sql$|snapshot[^/]*\.json$", re.I)
+# A test-NAMED file (TIER2 L292, 2026-12-09), from the fleet's own conventions as counted over every tracked file that
+# day: pytest's test_*.py (523), *_test.py and conftest.py; od9's tests/test_*.php (19); PHPUnit's *Test.php (500);
+# the C++ suites' test_*.cpp (14), *_test.cpp and *Tests.cpp (24); jest/vitest *.test.ts|js (7) and *.spec.js|ts.
+# Left out on purpose: test-*.php|sh|sql (scripts and seed data: the engine's scripts/test-od9-send-endpoint.php is an
+# ad-hoc script, not a test) and *TestCase.php (a base class).
+TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]*\.(?:py|php|cpp)|[^/]+_test\.(?:py|cpp)|[^/]*[a-z0-9]Test\.php"
+                       r"|[^/]*[a-z0-9]Tests\.cpp|[^/]+\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs)|conftest\.py)$")
+
+
+def test_file(rel: str) -> bool:
+    """A test-named file inside a tests/, fixtures/, seeds/ or __tests__/ folder of its OWN repository: `rel` is the
+    path relative to that repository's root (TIER2 L292)."""
+    return bool(FIXTURE_PATH.search(rel)) and bool(TEST_FILE.search(rel))
+
+
 HASH_ONLY = {"bcrypt hash"}
 PROSE_PATH = re.compile(r"\.(?:md|markdown|txt|rst)$", re.I)
 SHELL_PATH = re.compile(r"\.(?:sh|bash)$", re.I)
@@ -138,8 +226,12 @@ NAMES_A_THING = re.compile(r"(?:_NAME|_FIELD|_HEADER|_PARAM|_COOKIE|_PREFIX|_LAB
 # Log, which the first old-against-new run met in fleet code ($tokenStatus = 'expiring',
 # $passLog = 'logs/...jsonl'); _STATUS and _LOG in either spelling. Residue: a secret held in a
 # variable named for a status or a log.
+#   With the L291 quoted-key form (2026-12-09) the differential met error-message maps keyed by the state of a token
+#   or key, 'CARD_TOKEN_EXPIRED' and 'CARD_TOKEN_USED' => '<a sentence>' (the band's SquarePayment.php and the
+#   engine's Payment.php), 'api_key_unavailable' and 'token_unusable' => '<a sentence>' (the engine). A name ending in
+#   _EXPIRED, _USED, _UNAVAILABLE or _UNUSABLE names a state, not a value. Residue: a secret held under such a name.
 NAMES_A_THING_CAMEL = re.compile(r"(?<=[a-z0-9])(?:Name|Field|Header|Param|Cookie|Prefix|Label|Status|Log)$")
-NAMES_A_STATE = re.compile(r"_(?:STATUS|LOG)$", re.I)
+NAMES_A_STATE = re.compile(r"_(?:STATUS|LOG|EXPIRED|USED|UNAVAILABLE|UNUSABLE)$", re.I)
 
 # Lint-suppression markers. Four skills in this very repo declare
 # IGNORE_TOKEN = "brand-lint:ignore" — the NAME matches SECRET_NAME (…TOKEN…) so the
@@ -194,6 +286,65 @@ PHP_RULES = [
 ENV_RULE = ("env assign", re.compile(
     r"""^\s*(?:export\s+)?(%s)\s*=\s*['"]?([^\s'"#]+)['"]?""" % SECRET_NAME, re.I))
 CODE_RULE = ("code assign", re.compile(r"""(%s)\s*[=:]\s*['"]([^'"\n]{8,})['"]""" % SECRET_NAME, re.I))
+
+# --- TIER2 L291 (2026-12-09): the declaration forms the name rules did not read -------------------------------------
+# The 12-09 probe table planted a plain value under a secret name in each form: 74 of its rows passed. Each rule below
+# is a name rule like the three above: the same secret words, the same exemptions, the tests-and-prose one included.
+#  * shell declaration: export, local, readonly, declare and typeset, with or without options, and EVERY name=value
+#    pair after them: "declare [-aAfFgiIlnrtux] [-p] [name[=value] ...]", "local [option] name[=value] ...",
+#    "readonly [-aAf] [-p] [name[=value]] ...", "export [-fn] [-p] [name[=value]]"
+#    (https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html and Bourne-Shell-Builtins.html, read
+#    2026-12-09). The = is glued to the name, as bash needs it, so TypeScript's `readonly x = ...` is not read; in
+#    any file, since a CI step, a Dockerfile and a note hold shell too. A pair ENV_RULE reads as well is reported once.
+DECL_HEAD = re.compile(r"^\s*(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+")
+DECL_PAIR = re.compile(r"""(?<!\S)(%s)=['"]?([^\s'"#]+)""" % SECRET_NAME, re.I)
+
+
+class _DeclarationPairs:
+    """finditer() over every name=value pair of a shell declaration line; nothing on any other line."""
+    @staticmethod
+    def finditer(line: str):
+        head = DECL_HEAD.match(line)
+        return DECL_PAIR.finditer(line, head.end()) if head else iter(())
+
+
+DECL_RULE = ("shell declaration", _DeclarationPairs())
+#  * typed assign: a name, a colon, a type, = and a quoted value: TypeScript, Kotlin and Swift (const NAME: string =
+#    "...", val NAME: String = "..."), Python (NAME: str = "...", NAME: Final[str] = "...", str | None), Rust (let
+#    NAME: &'static str = "..."); and Go's var NAME string = "..." and const NAME string = "...". The type is one name
+#    with dots, an optional [..] or <..> and ?, joined to more by |; no two adjacent parts can take the same character
+#    (the def-line union rule ran in exponential time until 12-07; the selftest times a long line of this shape). The
+#    value floor is the code rule's: eight characters. A PHP typed property and a C or Java declaration were read.
+#    The name does not stand directly after an = or a : (band cc2's fix round, 2026-12-09): there it is a value in a
+#    key=value:key=value option string, as in ffmpeg's eof_action=pass:enable='between(t,...)' (NCZ's cut_take_short.py),
+#    which no declaration syntax writes. Residue: none for a declaration.
+_TYPE = (r"[&*]?(?:'\w+\s+)?[A-Za-z_][\w.]*(?:\[[^\]\n'\"=]*\]|<[^>\n'\"=]*>)?\??"
+         r"(?:[ \t]*\|[ \t]*[A-Za-z_][\w.]*(?:\[[^\]\n'\"=]*\])?\??)*")
+TYPED_RULE = ("typed assign", re.compile(r"""(?<![=:])(%s)[ \t]*:[ \t]*%s[ \t]*=[ \t]*['"]([^'"\n]{8,})['"]"""
+                                         % (SECRET_NAME, _TYPE), re.I))
+GO_TYPED_RULE = ("typed assign", re.compile(r"""\b(?:var|const)\s+(%s)\s+%s[ \t]*=[ \t]*['"]([^'"\n]{8,})['"]"""
+                                            % (SECRET_NAME, _TYPE), re.I))
+#  * Go's short declaration, NAME := "...": the code rule read only = and :.
+COLON_EQ_RULE = ("code assign", re.compile(r"""(%s)\s*:=\s*['"]([^'"\n]{8,})['"]""" % SECRET_NAME, re.I))
+#  * quoted key: a quoted name, then : (JSON, a Python dict, a JavaScript object), => (a PHP array) or ] = (a
+#    subscript write: conf['NAME'] = '...', $_ENV["NAME"] = "..."), then a quoted value of eight characters or more,
+#    the code rule's floor. A JSON schema ("password": {"type": ...}), null, a number, a variable and a call are not
+#    quoted and are not read. The value's closing quote is not an escaped one (the differential met a junit fixture,
+#    'pass': '<testcase classname=\"A\"...', in nightly-suites), and a key inside a string being built is code
+#    between two literals, judged as the code rule judges it (inside_literal; the engine's provisioning script
+#    writes "'smtp_pass' => " . var_export(...) . "," into a config).
+#    Refused on purpose, as the review of 2026-12-09 judged right: a sentence or a rule string under a secret-named
+#    quoted key is the exact shape of a real secret, so Laravel's stock lang/en/auth.php line (its password key holding
+#    the sentence The provided password is incorrect.), a Laravel validation rule string under that key (required,
+#    string, min:8, confirmed joined by pipes) and a prose label under it (Enter your password here) are refused
+#    (executor G's differential found none of them in the fleet that day); such a file is changed, not this rule.
+QKEY_RULE = ("quoted key", re.compile(r"""['"](%s)['"]\s*(?::|=>|\]\s*=)\s*['"]([^'"\n]{8,})(?<!\\)['"]"""
+                                      % SECRET_NAME, re.I))
+#  * SetEnv: Apache's "SetEnv env-variable [value]" (https://httpd.apache.org/docs/2.4/mod/mod_env.html, read
+#    2026-12-09: "A value beginning with a single or double quote ... is treated as quoted, as with SetEnv"), in any
+#    file (.htaccess, a vhost .conf, a note). A %{...} or ${...} value is a placeholder already.
+SETENV_RULE = ("SetEnv", re.compile(r"""^\s*SetEnv\s+(%s)\s+['"]?([^\s'"#]+)""" % SECRET_NAME, re.I))
+L291_RULES = [DECL_RULE, TYPED_RULE, GO_TYPED_RULE, COLON_EQ_RULE, QKEY_RULE, SETENV_RULE]
 
 # Three values that are not values (TIER2 L49, 2026-12-07), each the narrowest form that clears a
 # planted false positive, each with a selftest case on both sides:
@@ -260,9 +411,199 @@ def inside_literal(line: str, name_start: int, quote: str, val: str = "") -> boo
 #  * fetch()'s credentials option: credentials: 'same-origin' | 'include' | 'omit' is a browser
 #    mode, not a credential (eleven fleet files). Only that name with exactly those values.
 FETCH_CREDENTIALS = re.compile(r"^(?:same-origin|include|omit)$")
-MYSQL_LINE = re.compile(r"\b(?:mysql|mariadb|mysqldump|mariadb-dump)\b", re.I)
-# Space before -p, so `--platform` and `-platform` do not read as a password flag.
+# Every MySQL client program that takes -p<password> (TIER2 L290, 2026-12-09: mysqladmin, mysqlimport, mysqlcheck,
+# mysqlshow and mysqlslap were not read, while the output filter masks the first four): "-p[password] ... If given,
+# there must be no space between --password= or -p and the password following it"
+# (https://dev.mysql.com/doc/refman/8.4/en/connection-options.html; the client list is
+# https://dev.mysql.com/doc/refman/8.4/en/programs-client.html; MariaDB's page names mariadb and mariadb-dump;
+# all read 2026-12-09). A strict superset of the old list, so no line it read is lost.
+MYSQL_LINE = re.compile(r"\b(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap|mariadb"
+                        r"|mariadb-dump)\b", re.I)
+# Space before -p, so `--platform` and `-platform` do not read as a password flag. Two readings (L290, keyed to what
+# each clears, 2026-12-09):
+#  * anywhere on a line that names a client, as since 2026-08-12, with its floor of eight characters: it is what read
+#    `sshpass -p<value> ssh host mysql`, and the floor keeps another tool's option cluster on the same line
+#    (`cp -pR a b; mysql ...`) from reading as a password;
+#  * inside the client's own command (after the client word, before any | ; or & of the line), three characters or
+#    more, unquoted or in quotes that close around it (MYSQL_CMD). The closing quote and the three characters are
+#    what keep text ABOUT the flag off: this file's own case labels ("mysqladmin -p", ...) read -p", as a value "," and
+#    "cp -pR then mysql", "... cp -pR" read R (the 12-09 commit of this change was refused on four such lines).
+#  Neither takes a value that opens with a space after an optional quote, which is how code joins -p to a variable
+#  ("mysqladmin -p" + pw; the filter's quoted-value form read 139 such lines of the filter's and this file's own
+#  sources in the 12-09 measurement). Residue: a value of one or two characters, one that holds a space, a quote,
+#  | ; or &, and one of seven characters or fewer given to -p before the client word on its line.
+#  The client's -p is read within 400 characters of the client word (RISK-2, fix round 2026-12-09: an unbounded span
+#  re-read the rest of the line from every client word, and `mysql ` repeated over 48,000 characters took 9.5 s).
+#  Residue: a -p of seven characters or fewer standing more than 400 characters after its client word.
 MYSQL_PFLAG = re.compile(r"(?:^|\s)-p['\"]?([^\s'\"]{8,})")
+MYSQL_CMD = re.compile(r"(?<![A-Za-z0-9_.\-])(?i:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap"
+                       r"|mariadb|mariadb-dump)(?i:\.exe)?(?![A-Za-z0-9_\-])[^|;&\n]{0,400}?(?<!\S)-p"
+                       r"(?:\"([^\s\"|;&]{3,})\"|'([^\s'|;&]{3,})'|([^\s'\"|;&]{3,}))")
+
+# --- TIER2 L290 (2026-12-09): the rule families the output filter masks by where a value sits -------------------------
+# Each reads what secret_filter.py masks under the same tag (url-password, webhook, bearer, basic-auth, netrc, flag),
+# with this gate's placeholder and variable exemptions (FAMILY_VALUE_OK below), and is judged in every file, tests
+# and prose included, as the curl rule and the vendor shapes are. history_keyscan.py --selftest plants one sample of
+# each, which the filter must mask under that tag and this gate must refuse.
+# A value that only stands for one: a placeholder or a variable (PLACEHOLDER), the generic word for the thing
+# (CURL_WORD: postgres://user:password@host in a doc), an environment variable's name (NAMES_A_VARIABLE), or a run
+# of one filler character or a printf/format slot (***, xxx, ---, ___, ???, %s, %(name)s, {name}).
+FAMILY_FILLER = re.compile(r"^(?:\*+|x+|-+|_+|\?+|%\(?\w*\)?[sd]|\{\w*\})$", re.I)
+
+
+def family_value_ok(val: str) -> bool:
+    v = val.strip()
+    return (not v or bool(PLACEHOLDER.search(v)) or bool(CURL_WORD.match(v)) or bool(NAMES_A_VARIABLE.match(v))
+            or bool(FAMILY_FILLER.match(v)))
+
+
+#  * url-password: scheme://user:value@host, the filter's _URL_PASSWORD (a lower-case scheme, a user with no / : @
+#    or space, a value with no @ / or space, then the @). Residue: a scheme written in capitals.
+#    The scheme is at most 32 characters (RISK-2, fix round 2026-12-09: `a.` repeated over 80,000 characters took 5.7 s,
+#    each word boundary re-reading the run). A longer scheme with a + . or - in its last 32 characters is still read
+#    from there. Residue: a URL whose scheme is one run of more than 32 letters and digits.
+URL_PASSWORD = re.compile(r"\b[a-z][a-z0-9+.\-]{0,31}://[^/\s:@]+:(?P<val>[^@\s/]+)@")
+#  * webhook: a Discord webhook URL's token. "POST /webhooks/{webhook.id}/{webhook.token}"
+#    (https://docs.discord.com/developers/resources/webhook, read 2026-12-09); the page names no host, /api prefix or
+#    token length, so the host may have any subdomain (ptb., canary.: the match starts at discord, so any host part
+#    before it is read without being spelled out; spelling it out cost a scan of every position of a long line) and
+#    /api may carry a /v<digits> segment, which can only find more real tokens. Eight or more of letters, digits, - and
+#    _, as the filter. Residue: a token shorter than eight characters.
+WEBHOOK_URL = re.compile(r"discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/(?P<val>[A-Za-z0-9_\-]{8,})", re.I)
+#  * bearer: Bearer and twelve or more token characters, the filter's _BEARER. Prose holds "bearer" before a long
+#    word ("stop being bearer instruments. The same day", a test's "401 for bearer tok-from-the-file, sorry"), so a
+#    value of lower-case words joined by - _ or . is prose WHEN prose goes on after it: it ends a sentence, or a
+#    comma, semicolon, colon, ! ? or ) follows, or a space and a letter (PROSE_AFTER). A token in a header is
+#    followed by a quote or the line's end. Residue: a token of lower-case letters only (so joined) with a sentence
+#    going on after it.
+BEARER = re.compile(r"\b(?:[Bb]earer|BEARER)\s+(?P<val>[A-Za-z0-9._~+/=\-]{12,})")
+PROSE_WORDS = re.compile(r"^[a-z]+(?:[-_.][a-z]+)*\.?$")
+PROSE_AFTER = re.compile(r"[,;:!?)]| +[A-Za-z]")
+
+
+def prose_follows(line: str, m: re.Match) -> bool:
+    return m.group("val").endswith(".") or bool(PROSE_AFTER.match(line, m.end()))
+#  * basic-auth: Basic and twelve or more base64 characters, the filter's _BASIC, counted only when the value
+#    decodes to text holding a colon, which every real Basic credential does: the client "constructs the user-pass
+#    by concatenating the user-id, a single colon (":") character, and the password" and "obtains the
+#    basic-credentials by encoding this octet sequence using Base64 ([RFC4648], Section 4)"
+#    (https://www.rfc-editor.org/rfc/rfc7617, section 2, read 2026-12-09). "Basic authentication" and every other
+#    word after Basic in the fleet decodes to no such text (192 lines of the 12-09 measurement, none a credential).
+#    Residue: none that authenticates; a value that does not decode to user:password is not a Basic credential.
+BASIC_AUTH = re.compile(r"\b(?:[Bb]asic|BASIC)\s+(?P<val>[A-Za-z0-9+/]{12,}={0,2})")
+
+
+def basic_credential(val: str) -> bool:
+    import base64
+    import binascii
+    try:
+        text = base64.b64decode(val + "=" * (-len(val) % 4), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return False
+    return ":" in text and text.isprintable()
+
+
+#  * netrc: a password after a machine, login or account pair or after default, and a line that is only
+#    "password <value>" (an entry split over lines), the filter's _NETRC and _NETRC_ALONE. "they may be separated
+#    by spaces, tabs, or new-lines" (https://www.gnu.org/software/inetutils/manual/html_node/The-_002enetrc-file.html);
+#    curl: "Quoted strings are the only way a space character can be used in a username or password"
+#    (https://everything.curl.dev/usingcurl/netrc.html; both read 2026-12-09). Prose says "an account whose password
+#    the server rejects" and "account missing/inactive, password changed since the", so outside a file named .netrc or
+#    _netrc a value of lower-case letters is prose WHEN prose goes on after it: a space and a word that is not a netrc
+#    keyword (machine, login, password, account, macdef, default), or a punctuation mark. A netrc entry's password is
+#    followed by the line's end or the next keyword. A quoted value counts only when a space or the line's end follows
+#    it (code joins "... password " to a variable). Residue: a lower-case-letters password outside a .netrc file
+#    followed on its line by a word that is not a netrc keyword.
+#    A line that is only "password <lower-case letters>" ("  password required" in a note) is prose outside a .netrc
+#    or _netrc file, and a password inside one: a .netrc entry is usually written over several lines, so until the fix
+#    round of 2026-12-09 (the review's BUG-2) such a file's lower-case passphrase passed. Residue: outside a file named
+#    .netrc or _netrc, an entry split over lines whose password is lower-case letters only.
+_NETRC_WORD = r"(?:\"(?:\\.|[^\"\\\n])*\"(?=\s|$)|[^\s\"]\S*)"
+NETRC = re.compile(r"(?<!\S)(?:(?:machine|login|account)\s+" + _NETRC_WORD + r"|default)\s+password\s+(?P<val>"
+                   + _NETRC_WORD + r")")
+NETRC_ALONE = re.compile(r"^\s*password\s+(?![a-z]+\s*$)(?P<val>" + _NETRC_WORD + r")\s*$")
+NETRC_ALONE_IN_FILE = re.compile(r"^\s*password\s+(?P<val>" + _NETRC_WORD + r")\s*$")
+NETRC_FILE = re.compile(r"(?:^|/)[._]netrc$", re.I)
+LOWER_WORD = re.compile(r"^[a-z]+$")
+NETRC_PROSE_AFTER = re.compile(r"[,;:.!?)]| +(?!(?:machine|login|password|account|macdef|default)\b)[A-Za-z]")
+#  * flag: --<secret name> and its value, after a space or an =, the filter's _FLAG with this gate's secret words
+#    (a name's - read as _). Its value is one quoted string, or one unquoted run with no quote, space, paren, comma,
+#    bracket or shell operator (a run into code is not a value). Each exemption is keyed to the false positive of the
+#    12-09 measurement it clears (with the residue it leaves):
+#    - a function word of the sentence the flag sits in ("--email/--password to cover", "--password-file is a JSON
+#      file"), or a word naming the flag itself ("a --password flag"): FLAG_PROSE_WORDS only. Residue: a password
+#      that is literally one of those words.
+#    - digits after a flag whose name ends in a count word (`complete --agent x --tokens 450000`, --max-tokens 4096):
+#      COUNT_WORDS. An all-digit value after any other secret-named flag is refused. Residue: an all-digit secret
+#      after a flag whose name ends in a count word.
+#    - a path or a file name (--password-file creds.json, --token TOKEN.json, --password-file /etc/app/pw): a value
+#      that opens like a path or is one file name with a file extension (FLAG_PATH), not any value holding slashes,
+#      which a base64 token does. Residue: a secret that opens with / ~/ ./ or a drive, or that ends in one of those
+#      extensions.
+#    - code between two literals ("--password " + pw + " --host"): a quoted value that opens with a joining operator,
+#      after optional spaces (FLAG_CODE). Residue: a quoted secret that opens so.
+#    - MySQL's prompting form (`mysql -u root --password mydatabase`: "there must be no space between --password=
+#      or -p and the password", the page above): a value after a space, only when a MySQL or MariaDB client is the
+#      COMMAND of the flag's segment (in_mysql_command; MYSQL_COMMAND says what counts). Residue: a value after a space
+#      given to another program's secret-named flag written inside a MySQL client's own command segment
+#      (`mysql ... --api-key <value>`: the client has no such flag); mysql's own --password word is not a password.
+#    - a usage line's metavariable ("complete --agent ID [--tokens N]", fleet_ledger.py): a value of one character.
+#      Residue: a password of one character.
+#    Residue of the rule: a flag in a list of separate arguments (["tool", "--password", "<value>"]).
+#    The name is at most 64 characters (the review's RISK-2, fix round 2026-12-09: an unbounded name class re-read a
+#    run of name characters from every -- in it, and `_--a` repeated over 64,002 characters took 22.6 s). Residue: a
+#    flag whose name is longer than 64 characters is not read.
+FLAG = re.compile(r"(?<![A-Za-z0-9])--(?P<name>[A-Za-z][A-Za-z0-9_\-]{0,63})(?P<sep>\s+|=)"
+                  r"(?P<val>\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'`;&|<>(),\\\[\]]+)")
+DIGITS = re.compile(r"^\d+$")
+FLAG_PROSE_WORDS = frozenset({"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "if", "in", "into", "is",
+                              "it", "not", "of", "on", "or", "the", "then", "to", "was", "were", "with",
+                              # a word naming the flag itself (the filter's own case label "a --password flag",
+                              # met in all seven filter copies by the 12-09 differential; the leader's list adds
+                              # value, field and prompt): "the --password flag", "--token option"
+                              "flag", "flags", "option", "options", "argument", "arguments", "parameter", "parameters",
+                              "switch", "value", "values", "field", "fields", "prompt", "setting", "settings"})
+COUNT_WORDS = frozenset({"tokens", "count", "counts", "limit", "budget", "length", "len", "size", "max", "min", "ttl",
+                         "timeout", "retries", "seconds", "secs", "minutes", "hours", "days", "rounds", "bits"})
+FLAG_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|~?/|\.{1,2}/)|^[\w.\-]+\.(?:json|txt|pem|key|crt|p12|pfx|ini|cnf|env"
+                       r"|ya?ml|toml|cfg|conf)$", re.I)
+FLAG_CODE = re.compile(r"^\s*[.+,|&~%)]")
+
+
+# MySQL's prompting form is judged by the COMMAND of the flag's segment (the review's BUG-3, fix round 2026-12-09): the
+# first word after the line start, | ; & ( or a backtick, past leading spaces, quotes, a shell prompt ($ > #), the
+# wrappers sudo, env, exec, time, nohup, command and nice, and NAME=value assignments; a path before the client and .exe
+# after it are allowed. Until then a client word ANYWHERE earlier in the segment counted, so `aws rds
+# create-db-instance --engine mysql ... --master-user-password <value>`, an instance named prod-mysql-1 and
+# `./provision.sh --db mariadb --admin-password <value>` passed. Every part is bounded and each segment is judged once
+# per line (cached), so a long line costs one pass (the old reading scanned back from every flag).
+MYSQL_COMMAND = re.compile(r"[\s\"'`(\[$>#]{0,64}(?:(?:sudo|env|exec|time|nohup|command|nice)\s+"
+                           r"|[A-Za-z_]\w{0,63}=\S{0,255}\s+){0,8}(?:[^\s\"'`/\\]{0,255}[/\\]){0,32}"
+                           r"(?i:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap|mariadb|mariadb-dump)"
+                           r"(?i:\.exe)?(?=[\s\"'`)\]]|$)")
+_COMMAND_CUT = re.compile(r"[|;&(`]")
+
+
+@functools.lru_cache(maxsize=8)
+def _command_cuts(line: str) -> tuple[int, ...]:
+    return tuple(m.start() for m in _COMMAND_CUT.finditer(line))
+
+
+@functools.lru_cache(maxsize=64)
+def _mysql_segment(line: str, start: int) -> bool:
+    return bool(MYSQL_COMMAND.match(line, start))
+
+
+def in_mysql_command(line: str, at: int) -> bool:
+    """True when a MySQL or MariaDB client is the command of the segment that holds `at` (the text after the last
+    | ; & ( or backtick before it)."""
+    cuts = _command_cuts(line)
+    k = bisect.bisect_left(cuts, at)
+    return _mysql_segment(line, cuts[k - 1] + 1 if k else 0)
+
+
+def _strip_quotes(v: str) -> str:
+    return v[1:-1] if len(v) >= 2 and v[0] in "'\"" and v[-1] == v[0] else v
 
 # --- value-based -----------------------------------------------------------------------
 # Tails are length-bounded so a bare prefix in prose ("a sq0csp- secret, 50 chars") does
@@ -276,10 +617,17 @@ MYSQL_PFLAG = re.compile(r"(?:^|\s)-p['\"]?([^\s'\"]{8,})")
 # Two keep a vendor's real length where the filter masks shorter runs (GitHub classic tokens are
 # 36 characters after the prefix, an sk- key 30 and more): the first old-against-new run found
 # the shorter runs only in tests' made-up tokens.
+# The two EAA shapes keep the history rule's edges (TIER2 L309, 2026-12-09; gitleaks-fleet.toml says why and cites
+# the pages): a base64 run holds EAA and twenty letters by chance after a + or a /, which \b accepts, so a committed
+# data:image/png;base64 URI was the same false positive here as in history. Not after a letter, digit, _, + or /,
+# and not followed by a letter, digit, + / or = (nor _ or - for Square's class, which reads them): a strict subset of
+# the \b form. Residue: a real token written directly after a + or /, or directly before a + / or =.
+_EAA_BEFORE = r"(?<![A-Za-z0-9_+/])"
 UNIVERSAL = [
     ("square production app secret", re.compile(r"\bsq0csp-[A-Za-z0-9_\-]{20,}")),
     ("square sandbox app secret",    re.compile(r"\bsq0csb-[A-Za-z0-9_\-]{20,}")),
-    ("square access token",          re.compile(r"\b(?:EAAA[A-Za-z0-9_\-]{25,}|sq0atp-[A-Za-z0-9_\-]{20,})")),
+    ("square access token",          re.compile(r"(?:" + _EAA_BEFORE + r"EAAA[A-Za-z0-9_\-]{25,}(?![A-Za-z0-9_\-+/=])"
+                                                r"|\bsq0atp-[A-Za-z0-9_\-]{20,})")),
     ("AWS access key id",            re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("PEM private key",              re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----")),
     ("Stripe key",                   re.compile(r"\b[rs]k_(?:live|test)_[0-9a-zA-Z]{16,}\b")),
@@ -289,7 +637,7 @@ UNIVERSAL = [
     ("Slack token",                  re.compile(r"\bxox[abposr]-[0-9A-Za-z-]{10,}\b")),
     ("Google API key",               re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("Google OAuth access token",    re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}")),
-    ("Meta access token",            re.compile(r"\bEAA[A-Za-z0-9]{20,}")),
+    ("Meta access token",            re.compile(_EAA_BEFORE + r"EAA[A-Za-z0-9]{20,}(?![A-Za-z0-9+/=])")),
     ("Brevo key",                    re.compile(r"\bx(?:key|smtp)sib-[A-Za-z0-9\-]{20,}")),
     ("SendGrid key",                 re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}")),
     ("NVIDIA key",                   re.compile(r"\bnvapi-[A-Za-z0-9_\-]{20,}")),
@@ -365,7 +713,10 @@ CURL_WORD = re.compile(r"^(?:pass(?:word|wd)?|pwd|pw|secret|token|api[_-]?key|ke
 #   before a backslash or slash is a drive path. Residue: a user holding any other character (which is
 #   what a date format is; the filter's rule masks it), and the glued spelling on a line that does not
 #   say curl.
-CURL_LINE = re.compile(r"\bcurl\b", re.I)
+# The word curl inside the output filter's own mask tag (<redacted:curl-password>) does not make a line a curl line
+# (executor F's check of 12-09: a line already filtered once read as naming curl, so a glued -u<word>:<word> on it
+# was refused; F fixed the same in the filter).
+CURL_LINE = re.compile(r"(?<!redacted:)\bcurl\b", re.I)
 CURL_USER = re.compile(r"""(?:^|(?<=[\s"'=(\[,`]))(?:-[A-Za-z]{0,6}[uU](\s*)|--(?:proxy-)?user(?:\s+|=))"""
                        r"""['"]?([A-Za-z0-9_.@$\-{}]+):([^\s'"\x00-\x1f\x7f\ufffd]+)""")
 
@@ -408,20 +759,28 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
         if is_env:
             rules.append(ENV_RULE)
         rules.append(CODE_RULE)
+        rules.extend(L291_RULES)
         seen = set()
-        for label, rx in rules:
+        # Every name rule's name holds a secret word, so a line with none cannot match one: skipped at once (the name
+        # rules grew from three to nine with L291, 2026-12-09; most lines of most files hold no secret word).
+        named_line = SECRET_WORD.search(line) is not None
+        for label, rx in (rules if named_line else ()):
             for m in rx.finditer(line):
                 name, val = m.group(1), m.group(2)
+                shellish = label in ("env assign", "shell declaration")
                 if not names_a_secret(name):
                     continue
-                if not val or PLACEHOLDER.search(val) or is_lint_marker(val):
+                if not val or PLACEHOLDER.search(val.strip()) or is_lint_marker(val):
+                    continue
+                if BCRYPT_VALUE.match(val.strip()):          # the bcrypt shape judges a hash (UNIVERSAL)
                     continue
                 if SHORT_DIGITS.match(val.strip()):
                     continue
-                if (label == "env assign" and SHELL_PATH.search(path) and ARRAY_ASSIGN.match(line, m.end(1))
+                if (shellish and SHELL_PATH.search(path) and ARRAY_ASSIGN.match(line, m.end(1))
                         and array_of_words(line[m.end(1) + 2:])):
                     continue
-                if label == "code assign" and inside_literal(line, m.start(1), line[m.start(2) - 1], val):
+                if (label in ("code assign", "typed assign", "quoted key")
+                        and inside_literal(line, m.start(1), line[m.start(2) - 1], val)):
                     continue
                 if name.lower() == "credentials" and FETCH_CREDENTIALS.match(val):
                     continue
@@ -432,17 +791,23 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
                 if (label == "code assign" and DEF_LINE.match(line) and ":" in line[m.end(1):m.start(2)]
                         and PY_ANNOTATION.match(val)):
                     continue
-                # A name the old upper-case rule never read (lower or mixed case), in a test or
-                # fixture path, or in prose (a note, a TIER2 line): test files carry made-up values
-                # under such names by the dozen (secret = "...", api_key="..." in fifteen fleet
-                # test files) and notes put a quoted sentence after a secret word and a colon. Upper-case names there
-                # are judged as before, and vendor shapes and curl -u always. Residue: a real secret
-                # with no vendor shape under a lower- or mixed-case name in a tests/ or fixtures/
-                # path or in a .md/.txt/.rst file. That is wider than test data: the reviewer counted
-                # 126 ordinary source files under matching paths (a seeder class under seeds/, a config
-                # under test/), and a --path audit from above a tests/ folder exempts everything under
-                # it. The folder name is anchored at a path segment (selftest: src/contest/ is read).
-                if name != name.upper() and (FIXTURE_PATH.search(path) or PROSE_PATH.search(path)):
+                # A name the old upper-case rule never read (lower or mixed case), in a test file or in
+                # prose (a note, a TIER2 line): test files carry made-up values under such names by the
+                # dozen (secret = "...", api_key="..." in fifteen fleet test files) and notes put a quoted
+                # sentence after a secret word and a colon. Upper-case names there are judged as before,
+                # and vendor shapes and the place families always. Since TIER2 L292 (2026-12-09) a test
+                # file is a test-NAMED file (TEST_FILE) inside a tests/, fixtures/, seeds/ or __tests__/
+                # folder of its OWN repository: `path` is repository-relative (the hook's staged paths
+                # are; main() makes a --path, named or --stdin path so by the nearest folder above it
+                # holding a .git entry), so a folder above the repository root never counts. Until then
+                # any file under such a folder was exempt (158 tracked fleet files that day that are not
+                # test-named: helpers, harnesses, fixture data, seeders), and a --path audit started above
+                # a tests/ folder exempted everything under it. Residue: a real secret with no vendor shape
+                # under a lower- or mixed-case name in one of the 1,064 test-named files inside a test
+                # folder (counted with test_file() itself over every tracked fleet file, 2026-12-09), or in
+                # a .md/.txt/.rst file. The folder name is anchored at a path segment (selftest:
+                # src/contest/test_app.py is read).
+                if name != name.upper() and (test_file(path) or PROSE_PATH.search(path)):
                     continue
                 # An unquoted shell value shaped like a call is another language's code inside a shell
                 # file (a Python heredoc: token=str(os.getpid())+uuid4().hex). Only in .sh/.bash files;
@@ -452,14 +817,16 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
                 # value, and a heredoc body is not shell at all). Now only the call shape: an
                 # identifier, an opening paren, a closing paren later. Residue: a secret that itself
                 # starts with letters and an opening paren and holds a closing paren later.
-                if (label == "env assign" and SHELL_PATH.search(path) and line[m.start(2) - 1] not in "'\""
+                if (shellish and SHELL_PATH.search(path) and line[m.start(2) - 1] not in "'\""
                         and CALL_SHAPE.match(val)):
                     continue
                 if NAMES_A_THING.search(name) or NAMES_A_THING_CAMEL.search(name) or NAMES_A_STATE.search(name):
                     continue
                 if echoes_own_name(name, val) or NAMES_A_VARIABLE.match(val.strip()):
                     continue
-                if label == "code assign" and IS_PATH.search(val):
+                # A path is not a secret (PRIVATE_KEY_PATH = "~/.ssh/id_rsa"). The L291 forms take it as the code
+                # rule always has; env assign keeps its old reading (a path there was refused, and still is).
+                if label in ("code assign", "shell declaration", "typed assign", "quoted key", "SetEnv") and IS_PATH.search(val):
                     continue
                 if (name, val) in seen:
                     continue
@@ -469,9 +836,16 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
                 secrets.append(f"{path}:{i}: {label} {show_name(name)}, {redact(val)}")
 
         if MYSQL_LINE.search(line):
+            told = set()
             for m in MYSQL_PFLAG.finditer(line):
                 val = m.group(1)
                 if not PLACEHOLDER.search(val):
+                    told.add(m.start(1))
+                    secrets.append(f"{path}:{i}: mysql -p flag, {redact(val)}")
+            for m in MYSQL_CMD.finditer(line):                 # inside the client's own command, three and more
+                g = next(k for k in (1, 2, 3) if m.group(k) is not None)
+                val = m.group(g)
+                if m.start(g) not in told and not family_value_ok(val):
                     secrets.append(f"{path}:{i}: mysql -p flag, {redact(val)}")
 
         for m in CURL_USER.finditer(line):
@@ -482,6 +856,41 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
                 continue
             if not PLACEHOLDER.search(val) and not CURL_WORD.match(val):
                 secrets.append(f"{path}:{i}: curl -u with a password, {redact(val)}")
+
+        # TIER2 L290 (2026-12-09): the families the output filter masks by where a value sits (rules above).
+        for m in URL_PASSWORD.finditer(line):
+            if not family_value_ok(m.group("val")):
+                secrets.append(f"{path}:{i}: password in a URL, {redact(m.group('val'))}")
+        for m in WEBHOOK_URL.finditer(line):
+            if not family_value_ok(m.group("val")):
+                secrets.append(f"{path}:{i}: Discord webhook token, {redact(m.group('val'))}")
+        for m in BEARER.finditer(line):
+            if not (family_value_ok(m.group("val")) or (PROSE_WORDS.match(m.group("val")) and prose_follows(line, m))):
+                secrets.append(f"{path}:{i}: bearer token, {redact(m.group('val'))}")
+        for m in BASIC_AUTH.finditer(line):
+            if basic_credential(m.group("val")) and not family_value_ok(m.group("val")):
+                secrets.append(f"{path}:{i}: basic auth credentials, {redact(m.group('val'))}")
+        for rx in (NETRC, NETRC_ALONE_IN_FILE if NETRC_FILE.search(path) else NETRC_ALONE):
+            for m in rx.finditer(line):
+                val = _strip_quotes(m.group("val"))
+                if family_value_ok(val) or (LOWER_WORD.match(val) and not NETRC_FILE.search(path)
+                                            and NETRC_PROSE_AFTER.match(line, m.end())):
+                    continue
+                secrets.append(f"{path}:{i}: netrc password, {redact(val)}")
+        for m in FLAG.finditer(line):
+            name, sep, raw = m.group("name"), m.group("sep"), m.group("val")
+            nm = name.replace("-", "_")
+            if not names_a_secret(nm) or NAMES_A_THING.search(nm) or NAMES_A_STATE.search(nm):
+                continue
+            val = _strip_quotes(raw)
+            if raw[:1] in "'\"" and FLAG_CODE.match(val):
+                continue                                  # "--password " + pw: code between two literals
+            last = re.split(r"[-_]", name.lower())[-1]
+            if (len(val) < 2 or family_value_ok(val) or val in FLAG_PROSE_WORDS
+                    or (DIGITS.match(val) and last in COUNT_WORDS) or FLAG_PATH.search(val)
+                    or (sep != "=" and in_mysql_command(line, m.start())) or any(v == val for _, v in seen)):
+                continue
+            secrets.append(f"{path}:{i}: password flag --{show_name(name)}, {redact(val)}")
 
         for label, rx in UNIVERSAL:
             valid = VALIDATE.get(label)
@@ -501,6 +910,20 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
 # and refuses every commit that touches it — and the fix is NOT a path exemption, which
 # would be the one place in the repo a real secret could hide from the gate.
 _J = "".join
+
+
+def _b64(s: str) -> str:
+    import base64
+    return base64.b64encode(s.encode()).decode()
+
+
+# The L291 cases' names and value, joined from pieces (upper, lower and camel case; a plain 12-character value).
+_NU, _NL, _NC = _J(["DB_PASS", "WORD"]), _J(["db_pass", "word"]), _J(["dbPass", "word"])
+_V12 = _J(["Hq7mZ2", "kP9wx4"])
+# The fix round's (2026-12-09): a nine-character value (the quoted-key floor is eight) and sixteen lower-case letters.
+_V9, _LOW16 = _J(["Hq7m", "Z2kP9"]), _J(["kqzvwmxt", "rplhgnbd"])
+
+
 FIXTURES = [
     # (name, path, body, expect_hit)
     ("provider token",   "a.py",   "client_secret = '" + _J(["sq0", "csp-"]) + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4'", True),
@@ -693,6 +1116,281 @@ FIXTURES = [
     ("call shape in .env", ".env", _J(["DB_PASS", "WORD"]) + "=" + _J(["Hqzmab(kP9w", ")x7"]), True),
     ("union after a colon, js", "a.js", "const o = { " + _J(["tok", "en"]) + ': "' + _J(["Hqzmab", " | kPwxyz"]) + '" };', True),
     ("letters array, .env", ".env", _J(["DB_PASS", "WORD"]) + "=(" + _J(["Hqzw", "kxmv"]), True),
+
+    # --- TIER2 L309 (2026-12-09): the EAA edges. A real-shaped token is found after a quote, an =, a space, a colon,
+    # at a line start and beside a data: URI on its line; a run inside base64 after / or + (the leading edge), or at
+    # a payload's start and followed by + (the trailing edge), is not. Square's EAAA form the same.
+    ("meta after a quote", "p.json", '{"t": "' + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw" + '"}', True),
+    ("meta after =",      "p.txt",  "x=" + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw", True),
+    ("meta after a space", "p.txt", "t " + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw" + " end", True),
+    ("meta after a colon", "p.txt", "t:" + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw", True),
+    ("meta at a line start", "p.txt", "first\n" + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw", True),
+    ("meta beside a data URI", "r.json", '{"shot": "data:image/png;base64,iVBORw0KGgo/' + _J(["EA", "AG"])
+                                + "m0ZBz1x2Y3c4V5b6N7m8Qw+Zx9=" + '", "t": "' + _J(["EA", "AG"]) + "Qw1Er2Ty3Ui4Op5As6Df7" + '"}', True),
+    ("meta in base64 after /", "r.json", '{"shot": "data:image/png;base64,iVBORw0KGgo/' + _J(["EA", "AG"])
+                                + "m0ZBz1x2Y3c4V5b6N7m8Qw" + '"}', False),
+    ("meta in base64 after +", "r.json", '{"shot": "data:image/png;base64,iVBORw0KGgo+' + _J(["EA", "AG"])
+                                + "m0ZBz1x2Y3c4V5b6N7m8Qw" + '"}', False),
+    ("meta, base64 goes on", "r.json", '{"shot": "data:image/png;base64,' + _J(["EA", "AG"])
+                                + "m0ZBz1x2Y3c4V5b6N7m8Qw+Zx9/" + '"}', False),
+    ("square after a quote", "p.json", '{"t": "' + _J(["EA", "AA"]) + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0" + '"}', True),
+    ("square in base64 after /", "r.json", '{"shot": "data:image/png;base64,iVBORw0KGgo/' + _J(["EA", "AA"])
+                                + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0" + '"}', False),
+    ("square, base64 goes on", "r.json", '{"shot": "data:image/png;base64,' + _J(["EA", "AA"])
+                                + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0/Zx9" + '"}', False),
+
+    # --- TIER2 L290 (2026-12-09): the seven families, each with the value it must clear, a real look-alike at the
+    # edge of every exemption, and the plant. "pass"/"word", "web"/"hooks", "Bea"/"rer" are split so no line of this
+    # file is itself a finding.
+    ("url password",      "d.sh",  "git clone https://deploy:" + _J(["Hq7mZ2", "kP9wx4"]) + "@git.x.invalid/r.git", True),
+    ("url password, .env", ".env", "DATABASE_URL=postgres://app:" + _J(["Hq7mZ2", "kP9wx4"]) + "@db.x.invalid:5432/app", True),
+    ("url, curl",         "d.sh",  "curl https://admin:" + _J(["Hq7mZ2", "kP9wx4"]) + "@x.invalid/api", True),
+    ("url, generic word", "d.md",  "postgres://user:" + _J(["pass", "word"]) + "@localhost/db", False),
+    ("url, word-like real", "d.sh", "https://app:" + _J(["pass", "word123"]) + "@db.x.invalid", True),
+    ("url, variables",    "d.sh",  "curl https://${API_USER}:${API_PW}@x.invalid/api", False),
+    ("url, port then at", "d.sh",  "curl http://localhost:8080/x@y", False),
+    ("url, user only",    "d.sh",  "git clone ssh://git@x.invalid:22/r.git", False),
+    ("webhook token",     "n.py",  'URL = "https://discord.com/api/web' + "hooks/123456789012345678/"
+                                   + _J(["Ab1Cd2Ef3Gh4", "Ij5Kl6Mn7Op8"]) + '"', True),
+    ("webhook, v10, ptb", "n.py",  '"https://ptb.discord.com/api/v10/web' + "hooks/123456789012345678/"
+                                   + _J(["Ab1Cd2Ef3Gh4", "Ij5Kl6Mn7Op8"]) + '"', True),
+    ("webhook, 8 chars",  "n.py",  '"https://discordapp.com/api/web' + "hooks/1234/" + _J(["Zq9x", "K2mW"]) + '"', True),
+    ("webhook, doc form", "n.md",  "POST https://discord.com/api/webhooks/{webhook.id}/{webhook.token}", False),
+    ("webhook, your token", "n.md", "https://discord.com/api/webhooks/123456789012345678/YOUR_WEBHOOK_TOKEN", False),
+    ("bearer header",     "c.sh",  'curl -H "Authorization: ' + _J(["Bea", "rer "]) + _J(["Hq7mZ2", "kP9wx4Ab12"]) + '" https://x.invalid', True),
+    ("bearer, prose",     "t.php", ' * not "one user") stop being bearer instruments. The same day', False),
+    ("bearer, words",     "h.py",  'scrub("401 for bearer tok-from-the-file, sorry")', False),
+    ("bearer, a digit",   "h.py",  'scrub("401 for ' + _J(["bea", "rer "]) + 'tok-from-the-file9x")', True),
+    ("bearer, a digit, prose after", "h.py", 'scrub("401 for ' + _J(["bea", "rer "]) + 'tok-from-the-file9x, sorry")', True),
+    ("bearer, variable",  "c.sh",  'curl -H "Authorization: Bearer $TOKEN"', False),
+    ("bearer, env name",  "c.md",  "Authorization: Bearer YOUR_API_TOKEN", False),
+    ("basic credentials", "c.sh",  'curl -H "Authorization: ' + _J(["Ba", "sic "]) + _b64("admin:" + _J(["Hq7mZ2", "kP9wx4"]))
+                                   + '" https://x.invalid', True),
+    ("basic, prose",      "a.md",  "Basic authentication sends the credentials", False),
+    ("basic, no colon",   "a.md",  "Basic " + _b64(_J(["adminHq7mZ2", "kP9wx4"])), False),
+    ("netrc line",        ".netrc", "machine x.invalid login admin " + _J(["pass", "word "]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("netrc alone",       ".netrc", "  " + _J(["pass", "word "]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("netrc, lower in .netrc", ".netrc", "machine x.invalid login admin " + _J(["pass", "word "]) + "hunterxyz", True),
+    ("netrc, prose",      "m.py",  'print("refusing to add an account whose ' + _J(["pass", "word "]) + 'the server rejects")', False),
+    ("netrc, lower, code", "m.py", "account admin " + _J(["pass", "word "]) + "hunterxyz9", True),
+    ("netrc, code join",  "m.py",  '"machine " + host + " login " + user + " ' + _J(["pass", "word "]) + '" + pw', False),
+    ("netrc, required",   "x.txt", "  " + _J(["pass", "word "]) + "required", False),
+    ("netrc, placeholder", ".netrc", "machine x.invalid login admin " + _J(["pass", "word "]) + "<value>", False),
+    ("mysqladmin -p",     "d.sh",  "mysqladmin -u root -p" + _J(["Hq7mZ2", "kP9wx4"]) + " status", True),
+    ("mysqlimport -p",    "d.sh",  "mysqlimport -u root -p" + _J(["Hq7mZ2", "kP9wx4"]) + " app rows.csv", True),
+    ("mysqlslap, 8 chars", "d.sh", "mysqlslap -p" + _J(["Hq7m", "Z2kP"]) + " --auto-generate-sql", True),
+    ("mysqladmin, 7 chars", "d.sh", "mysqladmin -p" + _J(["Hq7m", "Z2k"]) + " status", True),
+    ("mysql, a short one", "d.sh", "mysql -u root -p" + _J(["ro", "ot"]) + " db", True),
+    ("cp -pR then mysql", "d.sh",  "cp -pR a b; mysql -u root db", False),
+    ("-p before the client", "d.sh", "sshpass -p" + _J(["Hq7m", "Z2k"]) + " ssh h mysql db", False),
+    ("-p before, eight",  "d.sh",  "sshpass -p" + _J(["Hq7m", "Z2kP"]) + " ssh h mysql db", True),
+    ("text about -p",     "n.py",  '("mysqladmin -p",     "d.sh",  "x")', False),
+    ("cp -pR in a label", "n.py",  '("cp -pR then mysql", "d.sh",  "cp -pR a b")', False),
+    ("mysql, quoted value", "d.sh", 'mysql -u root -p"' + _J(["Hq7mZ2", "kP9wx4"]) + '" db', True),
+    ("mysql, three chars", "d.sh", "mysql -u root -p" + _J(["Hq", "7"]) + " db", True),
+    ("mysqladmin, code",  "a.py",  'cmd = "mysqladmin -u root -p" + pw + " status"', False),
+    ("mysqladmin, var",   "d.sh",  'mysqladmin -u root -p"$DB_PASSWORD" status', False),
+    ("flag --password",   "r.sh",  "tool --" + _J(["pass", "word "]) + _J(["Hq7mZ2", "kP9wx4"]) + " --host db", True),
+    ("flag --password=",  "r.sh",  "tool --" + _J(["pass", "word="]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("flag --api-key",    "r.sh",  "tool --api-" + _J(["ke", "y "]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("flag --token=",     "r.sh",  "tool --tok" + _J(["en", "="]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("flag, quoted",      "r.sh",  "tool --db-" + _J(["pass", "word "]) + '"' + _J(["Hq7mZ2", "kP9wx4"]) + '"', True),
+    ("flag, prose word",  "s.php", '" ($ran checks). Pass --email/--' + _J(["pass", "word "]) + 'to cover the pages"', False),
+    ("flag, word, digit", "r.sh",  "tool --" + _J(["pass", "word "]) + "hunterxyz9", True),
+    ("flag, a count",     "SKILL.md", "complete --agent x --tok" + _J(["ens", " "]) + "450000 --status done", False),
+    ("flag, count, letter", "r.sh", "tool --tok" + _J(["en", " "]) + "450000a", True),
+    ("flag, code join",   "a.py",  'cmd = "mysqldump --' + _J(["pass", "word="]) + '" + pw', False),
+    ("flag, code between", "a.py", '"--' + _J(["pass", "word "]) + '" + pw + " --host"', False),
+    ("flag, mysql prompt", "d.sh", "mysql -u root --" + _J(["pass", "word "]) + "mydatabase", False),
+    ("flag, mysql glued", "d.sh",  "mysql -u root --" + _J(["pass", "word="]) + _J(["Hq7mZ2", "kP9wx4"]) + " mydb", True),
+    ("flag, path",        "r.sh",  "tool --" + _J(["pass", "word-file "]) + "/etc/app/pw.txt", False),
+    ("flag, variable",    "r.sh",  'tool --tok' + _J(["en", ' "$TOKEN"']), False),
+    ("flag, usage metavariable", "l.py", "  complete    --agent ID [--tok" + _J(["ens", " N]"]) + " [--status done|failed]", False),
+    ("flag, bracketed real", "l.py", "  run [--" + _J(["pass", "word "]) + _J(["Hq7mZ2", "kP"]) + "] now", True),
+    # note (a) of the leader, 2026-12-09: each flag exemption keyed to its false positive, a real look-alike at its edge
+    ("flag, digits after a password flag", "r.sh", "tool --" + _J(["pass", "word "]) + _J(["3847", "5610"]), True),
+    ("flag, digits after --token", "r.sh", "tool --tok" + _J(["en", " "]) + _J(["3847", "5610"]), True),
+    ("flag, digits after --max-tokens", "r.sh", "llm --max-tok" + _J(["ens", " "]) + "4096", False),
+    ("flag, a lower-case word", "r.sh", "tool --" + _J(["pass", "word "]) + "hunterxyz", True),
+    ("flag, a base64 token", "r.sh", "tool --tok" + _J(["en", " "]) + _J(["Zq81Lm/Rt5Vb", "2Nc6Xw9/KpD4sF7gH0"]), True),
+    ("flag, a file name", "r.sh",  "publish.py --tok" + _J(["en", " "]) + "TOKEN.json --channel UC", False),
+    ("flag, after a mysql command", "d.sh", 'mysql -e "select 1"; tool --' + _J(["pass", "word "]) + _J(["Hq7mZ2", "kP9wx4"]), True),
+    ("flag, quoted, opens with a space", "r.sh", "tool --" + _J(["pass", "word "]) + '" ' + _J(["Hq7mZ2", "kP9wx4"]) + '"', True),
+    ("flag, two characters", "r.sh", "tool --" + _J(["pass", "word "]) + "x9", True),
+    ("bearer, lower token in a header", "c.sh", 'curl -H "Authorization: ' + _J(["Bea", "rer "]) + 'kqzvwmxtrplhgnbd" https://x.invalid', True),
+    ("netrc, lower at the end", "m.sh", "machine x.invalid login admin " + _J(["pass", "word "]) + "hunterxyz", True),
+    ("netrc, lower then a keyword", "m.sh", "machine x.invalid login admin " + _J(["pass", "word "]) + "hunterxyz machine y.invalid", True),
+
+    # --- TIER2 L291 (2026-12-09): each declaration form planted (upper, lower and camel names), the value it must
+    # clear, and a look-alike at the edge of what it clears. ---
+    ("local NAME=v",      "deploy.sh", "    local " + _NL + "=" + _V12, True),
+    ("local -r NAME=v",   "deploy.sh", "    local -r " + _NU + "=" + _V12, True),
+    ("readonly NAME=v",   "deploy.sh", "readonly " + _NU + "=" + _V12, True),
+    ("declare -rx NAME=v", "deploy.sh", "declare -rx " + _NL + "=" + _V12, True),
+    ("typeset -r NAME=v", "deploy.sh", "typeset -r " + _NU + "=" + _V12, True),
+    ("export -n NAME=v",  "deploy.sh", "export -n " + _NL + "=" + _V12, True),
+    ("local, second pair", "deploy.sh", "    local user=admin " + _NL + "=" + _V12, True),
+    ("local in a CI step", "ci.yml", "        local " + _NU + "=" + _V12, True),
+    ("local NAME=$1",     "deploy.sh", '    local ' + _NL + '="$1"', False),
+    ("readonly NAME=$(..)", "deploy.sh", "readonly " + _NU + "=$(cat /run/x)", False),
+    ("readonly NAME=path", "deploy.sh", "readonly " + _J(["TOK", "EN_FILE"]) + "=/etc/app/x", False),
+    ("declare -a words",  "arr.sh", "declare -a " + _J(["PASS", "_LIST"]) + "=(alpha beta)", False),
+    ("declare -a secret", "arr.sh", "declare -a " + _J(["API_", "KEYS"]) + "=(alpha " + _V12 + ")", True),
+    ("TS readonly field", "a.ts",  "  readonly " + _J(["tok", "en"]) + " = this.config.get('x');", False),
+    ("TS const typed",    "app.ts", "const " + _NC + ": string = '" + _V12 + "';", True),
+    ("TS class field typed", "app.ts", '  private ' + _NL + ': string = "' + _V12 + '";', True),
+    ("Python typed",      "app.py", _NU + ": str = '" + _V12 + "'", True),
+    ("Python Final",      "app.py", _NL + ': Final[str] = "' + _V12 + '"', True),
+    ("Python union typed", "app.py", _NL + ': str | None = "' + _V12 + '"', True),
+    ("Kotlin val",        "App.kt", 'val ' + _NC + ': String = "' + _V12 + '"', True),
+    ("Swift let",         "App.swift", 'let ' + _NC + ': String = "' + _V12 + '"', True),
+    ("Rust let",          "main.rs", 'let ' + _NU + ": &'static str = \"" + _V12 + '";', True),
+    ("Go var typed",      "main.go", 'var ' + _NC + ' string = "' + _V12 + '"', True),
+    ("Go const typed",    "main.go", 'const ' + _NU + ' string = "' + _V12 + '"', True),
+    ("Go :=",             "main.go", '\t' + _NC + ' := "' + _V12 + '"', True),
+    ("typed, a call",     "app.ts", "const " + _J(["tok", "en"]) + ": string = getToken();", False),
+    ("typed, environ",    "app.py", _NU + ': str = os.environ["' + _NU + '"]', False),
+    ("typed, arrow param", "a.ts", "const f = (" + _J(["tok", "en"]) + ': string) => "Be" + "arer " + t;', False),
+    ("typed, placeholder", "app.py", _NU + ': str = "your-password-here"', False),
+    ("JSON key",          "config.json", '  "' + _NL + '": "' + _V12 + '",', True),
+    ("JSON key, upper",   "config.json", '{"' + _NU + '":"' + _V12 + '"}', True),
+    ("JSON key, second",  "config.json", '{"user": "admin", "' + _NC + '": "' + _V12 + '"}', True),
+    ("PHP arrow single",  "config.php", "    '" + _NL + "' => '" + _V12 + "',", True),
+    ("PHP arrow double",  "config.php", '    "' + _NU + '" => "' + _V12 + '",', True),
+    ("Python dict",       "settings.py", "CONF = {'" + _NL + "': '" + _V12 + "'}", True),
+    ("subscript write",   "settings.py", "conf['" + _NL + "'] = '" + _V12 + "'", True),
+    ("PHP $_ENV write",   "a.php", '$_ENV["' + _NU + '"] = "' + _V12 + '";', True),
+    ("JSON schema",       "schema.json", '"' + _NL + '": {"type": "string", "minLength": 12},', False),
+    ("JSON null",         "config.json", '"' + _NL + '": null,', False),
+    ("JSON empty",        "config.json", '"' + _NL + '": "",', False),
+    ("PHP arrow variable", "config.php", "'" + _NL + "' => $pass,", False),
+    ("PHP arrow env()",   "config.php", "'" + _NL + "' => env('" + _NU + "'),", False),
+    ("JSON label",        "lang.json", '"' + _NL + '": "Password",', False),
+    ("subscript compare", "settings.py", "if conf['" + _NL + "'] == '" + _V12 + "':", False),
+    ("word PASSAGE",      "evidence.json", '      "passage": "The study found a 92% drop in reported fraud",', False),
+    ("word PASSING",      "data.php", "        'passing' => 'A simple check: every claim holds.',", False),
+    ("PASSAGE + secret",  "evidence.json", '"passage_' + _J(["pass", "word"]) + '": "' + _V12 + '"', True),
+    ("SetEnv quoted",     ".htaccess", 'SetEnv ' + _NU + ' "' + _V12 + '"', True),
+    ("SetEnv bare",       ".htaccess", 'SetEnv ' + _NL + ' ' + _V12, True),
+    ("SetEnv in a vhost", "site.conf", '    SetEnv ' + _NU + ' ' + _V12, True),
+    ("SetEnv %{...}",     ".htaccess", 'SetEnv ' + _NU + ' %{ENV:REDIRECT_' + _NU + '}', False),
+    ("SetEnv ${...}",     "site.conf", 'SetEnv ' + _NU + ' ${' + _NU + '}', False),
+    ("SetEnvIf",          ".htaccess", 'SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1', False),
+    ("SetEnv, no value",  ".htaccess", "SetEnv " + _NU, False),
+    # --- the 12-09 L291 differential's false positives, each with its look-alike ---
+    ("a --password flag, prose", "f.py", '"a --' + _J(["pass", "word"]) + ' flag": (j("x"), "y"),', False),
+    ("key inside a literal", "p.php", '$s = "  \'' + _J(["smtp_", "pass"]) + '\' => " . var_export($p, true) . ",";', False),
+    ("key after a stray quote", "p.php", '$m = "can\'t"; $c = [\'' + _J(["smtp_", "pass"]) + "' => '" + _V12 + "'];", True),
+    ("escaped quote in a value", "s.py", "cases = {'" + _J(["pa", "ss"]) + "': '<testcase classname=\\\"A\\\"/>'}", False),
+    ("state EXPIRED",     "p.php", "'CARD_TOKEN_EXPIRED' => 'Your card token expired. Please try again.',", False),
+    ("state USED",        "p.php", "'CARD_TOKEN_USED' => 'This card token was already used.',", False),
+    ("state UNAVAILABLE", "p.php", "'api_key_unavailable' => 'The AI service is unavailable now.',", False),
+    ("state UNUSABLE",    "p.php", "'token_unusable' => 'the token cannot be used here',", False),
+    ("state word, then more", "p.php", "'" + _J(["TOK", "EN_USED_VALUE"]) + "' => '" + _V12 + "',", True),
+    ("state word first",  "p.php", "'" + _J(["USED_", "TOKEN"]) + "' => '" + _V12 + "',", True),
+    ("the --password option, prose", "d.md", "Pass the --" + _J(["pass", "word"]) + " option, or the prompt asks.", False),
+    ("flag, flag-like word", "r.sh", "tool --" + _J(["pass", "word "]) + "Flag2024x", True),
+    # the leader's second finding (12-09): the filter's mask tag holds the client's own name
+    ("a masked line, no client", "a.cpp", "const float c = -juce::jmin(MAX_CUT, x); // was <redacted:"
+                                     + _J(["cu", "rl-password>"]), False),
+    ("glued, client and a tag", "d.sh", _J(["cu", "rl -uadmin:"]) + _V12 + " https://x.invalid  # was <redacted:"
+                                        + _J(["cu", "rl-password>"]), True),
+    # --- TIER2 L292 (2026-12-09): lower- and mixed-case names are let go only in a test-NAMED file inside a test
+    # folder of its own repository (the paths here are repository-relative, as the hook's are) ---
+    ("seeder under seeds/", "seeds/UserSeeder.php", "$" + _NL + " = '" + _V12 + "';", True),
+    ("real test file",    "tests/test_login.py", _NL + ' = "' + _V12 + '"', False),
+    ("PHPUnit test file", "tests/Unit/LoginTest.php", "$" + _NL + " = '" + _V12 + "';", False),
+    ("contest.py in tests/", "tests/contest.py", _NL + ' = "' + _V12 + '"', True),
+    ("latest_config.py in tests/", "tests/latest_config.py", _NL + ' = "' + _V12 + '"', True),
+    ("attestation.php in tests/", "tests/attestation.php", "$" + _NL + " = '" + _V12 + "';", True),
+    ("helper in tests/",  "tests/support/Harness.php", "$" + _NL + " = '" + _V12 + "';", True),
+    ("test-named, no test folder", "src/test_app.py", _NL + ' = "' + _V12 + '"', True),
+    ("test-named in contest/", "src/contest/test_app.py", _NL + ' = "' + _V12 + '"', True),
+
+    # --- band cc2's fix round (2026-12-09), the review's BUG-1: a placeholder is judged by the WHOLE value. A real
+    # value that holds a former piece (a brace, 123456, mock, sample, fake, todo, an opening test) is refused in the
+    # name rules and the families; each anchored form still clears its false positive, with a look-alike at its edge.
+    ("ph: env, holding 123456", ".env", _NU + "=" + _J(["Winter", "123456xY7"]), True),
+    ("ph: code, holding a brace", "a.py", _NU + ' = "' + _J(["Hq7mZ", "{2kP9wx4"]) + '"', True),
+    ("ph: php define, holding mock", "a.php", "define('" + _J(["DB_", "PASS"]) + "', '" + _J(["Mock", "Hq7mZ2kP9"]) + "');", True),
+    ("ph: mysql -p, holding sample", "d.sh", "mysql -u root -p" + _J(["Hq7mZ2kP9", "Sample"]) + " db", True),
+    ("ph: url, holding a brace", ".env", "DATABASE_URL=postgres://app:" + _J(["Hq7mZ", "{2kP9wx4"]) + "@db.x.invalid/app", True),
+    ("ph: flag, opening with test", "r.sh", "tool --" + _J(["pass", "word "]) + _J(["test", "Hq7mZ2kP9w"]) + " --host db", True),
+    ("ph: netrc, holding fake", ".netrc", "machine x.invalid login admin " + _J(["pass", "word "]) + _J(["Hq7m", "FakeZ2kP9"]), True),
+    ("ph: bearer, holding todo", "c.sh", 'echo "' + _J(["Bea", "rer "]) + _J(["Hq7mZ2kP9w", "Todo4Ab12"]) + '" > h.txt', True),
+    ("ph: webhook, holding fake", "n.py", 'HOOK = "https://discord.com/api/web' + "hooks/123456789012345678/"
+                                     + _J(["Hq7mZ2kP9w", "Fake4Ab12Cd"]) + '"', True),
+    ("ph: quoted key, holding 123456", "config.json", '{"' + _NL + '": "' + _J(["Winter", "123456xY7"]) + '"}', True),
+    ("ph: SetEnv, holding a brace", ".htaccess", "SetEnv " + _NU + ' "' + _J(["Hq7mZ", "{2kP9wx4"]) + '"', True),
+    ("ph: a variable with a path", "d.sh", _J(["TOK", "EN_DIR"]) + '="$HOME/.cache/app"', False),
+    ("ph: $ then a symbol", ".env", _NU + "=$" + _J(["Hq7m", "!Z2kP9w"]), True),
+    ("ph: ${...} whole", ".env", _NU + "=${" + _NU + ":-}", False),
+    ("ph: ${...} then more", ".env", _NU + "=${X}" + _V12, True),
+    ("ph: $(...) then more", ".env", _NU + "=$(x)" + _V12, True),
+    ("ph: a template slot", "config.json", '{"' + _NL + '": "{{ vault_db_' + _J(["pass", "word"]) + ' }}"}', False),
+    ("ph: a brace pair inside", "config.json", '{"' + _NL + '": "' + _J(["Hq7m{Z2}", "kP9wx4"]) + '"}', True),
+    ("ph: angle brackets whole", ".env", _NU + "=<" + _J(["your-db-", "password>"]), False),
+    ("ph: angle brackets inside", ".env", _NU + "=" + _J(["Hq7m<Z2>", "kP9wx4"]), True),
+    ("ph: an environment read", "r.sh", "tool --tok" + _J(["en ", "process.env.API_TOKEN"]), False),
+    ("ph: an elided value", "a.py", _NU + ' = "' + _J(["sk-proj-", "..."]) + '"', False),
+    ("ph: an ellipsis in a long value", "a.py", _NU + ' = "' + _J(["Hq7mZ2kP9wx4Ab", "...Cd2Ef3Gh4Ij5"]) + '"', True),
+    ("ph: a phrase, test a word", "a.py", _NU + ' = "' + _J(["test_", "password_123"]) + '"', False),
+    ("ph: test beside a mixed word", "a.py", _NU + ' = "' + _J(["Hq7mZ2-", "test-kP9wx4"]) + '"', True),
+    ("ph: camelCase placeholder", "a.py", _NU + ' = "' + _J(["test", "PasswordHere"]) + '"', False),
+    ("ph: camelCase, a mixed tail", "a.py", _NU + ' = "' + _J(["test", "Hq7mZ2kP9"]) + '"', True),
+    ("ph: my, the first word", "a.py", _NU + ' = "' + _J(["my-db-", "password"]) + '"', False),
+    ("ph: my, a later word", "a.py", _NU + ' = "' + _J(["db-my-", "password9"]) + '"', True),
+    # nothing the gate at 42c1765 refused is let go: a form alone is not enough without one of its pieces
+    ("ph: your, then a dot", "a.py", _NU + ' = "' + _J(["enter.your.", "password"]) + '"', True),
+    ("ph: a prose label under a key", "lang.json", '  "' + _NL + '": "Enter your ' + _J(["pass", "word"]) + ' here",', True),
+    ("ph: Laravel's stock lang line", "lang/en/auth.php",
+     "    '" + _J(["pass", "word"]) + "' => 'The provided " + _J(["pass", "word"]) + " is incorrect.',", True),
+    ("ph: a Laravel validation rule", "app/Http/Requests/LoginRequest.php",
+     "    '" + _J(["pass", "word"]) + "' => 'required|string|min:8|confirmed',", True),
+    # the false positives the design differential met once the pieces were gone, each with its look-alike
+    ("ph: a placeholder, then a comma", "n.md", "Run mysql -u root -p<value>, then", False),
+    ("ph: a placeholder, then more", "n.md", "Run mysql -u root -p<value>" + _J(["Hq7m", "Z2kP"]) + " then", True),
+    ("bcrypt under a name, seed path", "database/seeds/UserSeeder.php",
+     "'" + _J(["pass", "word_hash"]) + "' => '" + _J(["$2y", "$10$"]) + "a" * 53 + "',", False),
+    ("bcrypt under a name, app code", "core/User.php",
+     "'" + _J(["pass", "word_hash"]) + "' => '" + _J(["$2y", "$10$"]) + "a" * 53 + "',", True),
+    ("a short $2y$ value under a name", "database/seeds/UserSeeder.php",
+     "'" + _J(["pass", "word_hash"]) + "' => '" + _J(["$2y", "$10$"]) + _V12 + "',", True),
+    ("zsh array of an expansion", "f.zsh", "    local -a line_" + _J(["tok", "ens"]) + "=(${(z)line})", False),
+    ("an array of a real value", "f.zsh", "    local -a line_" + _J(["tok", "ens"]) + "=(" + _J(["Hq7m{Z2}", "kP9"]) + ")", True),
+    ("a token pattern", "check.py", "TOKEN = re.compile(r'window\\.CSRF_" + _J(["TOK", "EN"]) + ' = "([0-9a-f]{64})"' + "')", False),
+    ("a token pattern, then more", "check.py", "TOKEN = re.compile(r'CSRF_" + _J(["TOK", "EN"]) + ' = "([0-9a-f]{64})'
+                                             + _J(["Hq7", "m"]) + '"' + "')", True),
+    ("an ffmpeg option string", "cut.py", "fc.append(f\"[v]overlay=0:0:eof_action=" + _J(["pa", "ss"])
+                                        + ":enable='between(t,{s:.3f},{e:.3f})'[o]\")", False),
+    ("typed, an attribute after a dot", "app.py", "self." + _NL + ": str = '" + _V12 + "'", True),
+    # --- the review's BUG-2: a .netrc entry over several lines with a lower-case password, in the file itself ---
+    ("netrc over lines, lower, .netrc", ".netrc", "machine x.invalid\n  login admin\n  " + _J(["pass", "word "]) + _LOW16, True),
+    ("netrc over lines, lower, _netrc", "_netrc", "default\n  login bot\n  " + _J(["pass", "word "]) + _LOW16, True),
+    ("netrc alone, lower, in a note", "notes.txt", "  " + _J(["pass", "word "]) + _LOW16, False),
+    # --- the review's BUG-3: MySQL's prompting form counts only when the client is the segment's command ---
+    ("flag, aws rds --engine mysql", "rds.sh", "aws rds create-db-instance --engine mysql --master-user-"
+                                             + _J(["pass", "word "]) + _V12, True),
+    ("flag, a mysql-named instance", "rds.sh", "aws rds modify-db-instance --db-instance-identifier prod-mysql-1 "
+                                             "--master-user-" + _J(["pass", "word "]) + _V12, True),
+    ("flag, told --db mariadb", "p.sh", "./provision.sh --db mariadb --admin-" + _J(["pass", "word "]) + _V12, True),
+    ("flag, a quoted client name", "p.sh", './provision.sh --db "mysql" --admin-' + _J(["pass", "word "]) + _V12, True),
+    ("flag, sudo mysql prompts", "d.sh", "sudo mysql -u root --" + _J(["pass", "word "]) + "mydatabase", False),
+    ("flag, mysql in a subshell", "d.sh", "n=$(mysql -u root --" + _J(["pass", "word "]) + "mydatabase -e 'select 1')", False),
+    ("flag, mysql in a Python string", "a.py", 'os.system("mysql -u root --' + _J(["pass", "word "]) + 'mydatabase")', False),
+    ("flag, a path to the client", "d.sh", "/usr/bin/mysql -u root --" + _J(["pass", "word "]) + "mydatabase", False),
+    ("flag, NAME=value, then mysql", "d.sh", "MYSQL_HOST=db mysql -u root --" + _J(["pass", "word "]) + "mydatabase", False),
+    # --- the review's RISK-3: one case for each of its surviving mutants M1 to M3 (M4 and M5 are checks below) ---
+    ("meta in single quotes", "p.py", "T = '" + _J(["EA", "AG"]) + "m0ZBz1x2Y3c4V5b6N7m8Qw" + "'", True),
+    ("url, upper-case base32", ".env", "DATABASE_URL=postgres://app:" + _J(["QX4MZ7KV", "R2TN6WBY"]) + "@db.x.invalid/app", True),
+    ("flag, upper-case base32", "r.sh", "tool --tok" + _J(["en ", "QX4MZ7KV", "R2TN6WBY"]) + " --host db", True),
+    ("JSON key, nine characters", "config.json", '{"' + _NL + '": "' + _V9 + '"}', True),
+    ("PHP arrow, eight characters", "config.php", "'" + _NL + "' => '" + _J(["Hq7m", "Z2kP"]) + "',", True),
+    # --- the fix round's mutant run (2026-12-09): an "unused" placeholder passes two layers, the 42c1765 piece
+    # ^unused[-_] and the anchored phrase, so each layer gets a look-alike just past its own edge (the run's survivor
+    # widened one layer while the other alone still refused the older look-alike) ---
+    ("ph: unused, then a dot (42c1765 refused it)", "a.php", "token: '" + _J(["unused.", "for.oauth"]) + "',", True),
+    ("ph: unused_, then a mixed word", "a.php", "token: '" + _J(["unused_", "Hq7mZ2kP9w"]) + "',", True),
 ]
 
 # One plant per UNIVERSAL label that must hit BY THAT LABEL, and a look-alike that must hit nothing
@@ -783,6 +1481,26 @@ def selftest(verbose: bool = True) -> bool:
     t0 = time.monotonic()
     scan("a.py", line)
     check("a def line holding a 22-name quoted union is scanned in under 1 second", time.monotonic() - t0 < 1)
+    # The L291 typed-assignment rule's type is a union too (2026-12-09): a 200-name union with no = after it.
+    line = _J(["tok", "en"]) + ": " + " | ".join(["Ab[x]"] * 200) + " !"
+    t0 = time.monotonic()
+    scan("a.py", line)
+    check("a typed line holding a 200-name union with no = is scanned in under 1 second", time.monotonic() - t0 < 1)
+    # The review's RISK-2 (band cc2's fix round, 2026-12-09): its crafted lines, now at 64,000 characters, each in under
+    # one second (unbounded, the flag-name run took 22.6 s at 64,002, the scheme run 5.7 s at 80,000, the client words
+    # 9.5 s at 48,000). Under --selftest only (band cc2 phase 2, 2026-12-09): together they cost about 0.7 s, and with
+    # them the pre-scan selftest that runs before EVERY scan grew from about 1.3 s to 2.1 s on one machine. The bounds
+    # they time live in this file, so they can only change in a commit of it, and the skills gate runs --selftest on
+    # every such commit (the weekly lint runs it too). Every correctness check above and below still runs before a scan.
+    if verbose:
+        for what, path, line in (("flag-name run", "a.sh", "x " + "_--a" * 16_000),
+                                 ("URL-scheme run", "a.txt", "a." * 32_000),
+                                 ("run of client words", "a.sh", ("my" + "sql ") * 10_667),
+                                 ("client then many password flags", "a.sh",
+                                  "my" + "sql " + ("--" + _J(["pass", "word"]) + " xy ") * 4_600)):
+            t0 = time.monotonic()
+            scan(path, line)
+            check(f"a {len(line):,}-character {what} line is scanned in under 1 second", time.monotonic() - t0 < 1)
 
     # redact() prints no character of a value, under every rule that reports one.
     v = (_HIDDEN * 3)[:14]
@@ -808,6 +1526,43 @@ def selftest(verbose: bool = True) -> bool:
         text = "\n".join(hits)
         check(f"{rule}: refused, and no character of the value is printed",
               bool(hits) and not any(c in text for c in _HIDDEN))
+    # Every rule added on 2026-12-09 (L290's families, L291's forms) hides its value too (band cc2's fix round, the
+    # review's M5: a password-flag finding that printed the value's last four characters survived, because the check
+    # above names six older rules only). An ASCII value, since four of these families read ASCII only: each plant is
+    # refused by its own rule, and no four characters in a row of the value (or of its base64) stand in the findings.
+    a = _J(["Zq81Lm7R", "t5Vb2Nc6"])
+    b = _b64("deploy:" + a)
+    planted_new = [
+        ("password in a URL", "u.sh", 'psql "postgres://app:' + a + '@db.x.invalid/app"', (a,)),
+        ("Discord webhook token", "w.py", 'HOOK = "https://discord.com/api/web' + "hooks/123456789012345678/" + a + '"', (a,)),
+        ("bearer token", "b.sh", 'echo "' + _J(["Bea", "rer "]) + a + '" > h.txt', (a,)),
+        ("basic auth credentials", "s.sh", 'echo "' + _J(["Ba", "sic "]) + b + '" > h.txt', (a, b)),
+        ("netrc password", ".netrc", "machine x.invalid login admin " + _J(["pass", "word "]) + a, (a,)),
+        ("netrc password", "_netrc", "  " + _J(["pass", "word "]) + a, (a,)),
+        ("mysql -p flag", "m.sh", "mysqladmin -u root -p" + a[:6] + " status", (a[:6],)),
+        ("password flag", "f.sh", "tool --" + _J(["pass", "word "]) + a + " --host db", (a,)),
+        ("shell declaration", "d.sh", "readonly " + _NU + "=" + a, (a,)),
+        ("typed assign", "t.ts", "const " + _NC + ": string = '" + a + "';", (a,)),
+        ("typed assign", "g.go", "var " + _NC + ' string = "' + a + '"', (a,)),
+        ("code assign", "c.go", _NC + ' := "' + a + '"', (a,)),
+        ("quoted key", "k.json", '{"' + _NL + '": "' + a + '"}', (a,)),
+        ("SetEnv", ".htaccess", "SetEnv " + _NU + " " + a, (a,)),
+    ]
+    for label, path, body, values in planted_new:
+        hits, _ = scan(path, body)
+        text = "\n".join(hits)
+        shown = [s[k:k + 4] for s in values for k in range(len(s) - 3) if s[k:k + 4] in text]
+        check(f"{label} ({path}): refused by that rule, and no four characters of its value are printed",
+              any(h.split(": ", 1)[-1].startswith(label) for h in hits) and not shown)
+
+    # This file's own source gives no finding (12-09: a rule that read its own case labels, -p", as a value, refused
+    # the commit that added it; the commit gate scans this file only when it is staged, so the selftest asks too).
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as fh:
+            own_hits, _ = scan("tools/secret-scan.py", fh.read())
+    except OSError:
+        own_hits = ["could not read this file"]
+    check(f"this file's own source gives no finding ({len(own_hits)})", not own_hits)
 
     # Text with a byte-order mark is read, whatever its encoding; a real binary is not (fix round).
     body = "APP=demo\n" + _J(["DB_PASS", "WORD"]) + "=" + _J(["realvalue", "12345"]) + "\n"
@@ -865,6 +1620,52 @@ def selftest(verbose: bool = True) -> bool:
                 rc = None
         check("a staged file that cannot be read refuses the commit (exit 1, the file named), never a skip",
               rc == 1 and "could not be read" in out and "a.txt" in out)
+
+        # TIER2 L292 (2026-12-09): a --path audit judges each file by its path in ITS OWN repository (the nearest
+        # folder above it with a .git entry, a folder or a file). A real tree, scanned by this file as a child: a
+        # test file and a helper in a repository's tests/ folder, a seeder, a name holding "test" that is not a test,
+        # a submodule-style inner checkout (.git is a file) whose tests/ folder counts against ITS root, an inner
+        # checkout that sits inside the outer one's tests/ folder (that folder is above its root and does not
+        # count), and an audit started above a tests/ folder that holds a whole repository.
+        cases = {"outer/tests/test_ok.py": False, "outer/tests/helper.py": True, "outer/seeds/UserSeeder.php": True,
+                 "outer/tests/contest.py": True, "outer/libs/inner/tests/test_inner.py": False,
+                 "outer/tests/nested/src/test_z.py": True, "audit/tests/repo/app/test_app.py": True}
+        out = ""
+        # The same files named on the command line and listed on --stdin (band cc2's fix round, 2026-12-09, the
+        # review's M4: only --path was driven, so judging those two modes by the path as given survived).
+        outs = {"named files": "", "--stdin": ""}
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                for rel in cases:
+                    full = os.path.join(td, *rel.split("/"))
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as fh:
+                        fh.write(_NL + ' = "' + _V12 + '"\n')
+                for repo in ("outer", "outer/tests/nested", "audit/tests/repo"):
+                    os.makedirs(os.path.join(td, *repo.split("/"), ".git"), exist_ok=True)
+                with open(os.path.join(td, "outer", "libs", "inner", ".git"), "w", encoding="utf-8") as fh:
+                    fh.write("gitdir: ../../.git/modules/inner\n")
+                for top in ("outer", "audit"):
+                    p = subprocess.run([sys.executable, os.path.abspath(__file__), "--path", os.path.join(td, top)],
+                                       cwd=td, env=genv, capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=120)
+                    out += p.stdout
+                files = [os.path.join(td, *rel.split("/")) for rel in cases]
+                for mode, args, given in (("named files", files, None),
+                                          ("--stdin", ["--stdin"], "\n".join(files) + "\n")):
+                    p = subprocess.run([sys.executable, os.path.abspath(__file__), *args], cwd=td, env=genv,
+                                       input=given, capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=120)
+                    outs[mode] = p.stdout
+            except Exception as exc:  # noqa: BLE001 - reported as the failing case
+                out = f"? {type(exc).__name__}"
+        got = {rel: (rel + ":1:") in out.replace("\\", "/") for rel in cases}
+        check("a --path audit judges each file in its own repository: "
+              + ", ".join(f"{rel} {'refused' if want else 'let go'}" for rel, want in cases.items()),
+              got == cases)
+        for mode, text in outs.items():
+            got = {rel: (rel + ":1:") in text.replace("\\", "/") for rel in cases}
+            check(f"{mode}: each file is judged in its own repository, as --path judges it", got == cases)
     return ok
 
 
@@ -936,6 +1737,43 @@ def read_text(path: str, use_working: bool) -> str | None:
         raise Unreadable(type(exc).__name__) from None
 
 
+class RepoRelative:
+    """The path a file is JUDGED by (TIER2 L292, 2026-12-09): relative to the nearest folder above it that holds a
+    .git entry (a folder, or the file a submodule or a worktree has), so the tests exemption and the seed-path
+    exemption read the file's place in its OWN repository, and a tests/ folder above that root never counts. Looked
+    up on disk with a cache per folder, never by calling git (the hook's staged paths need none). With no repository
+    above a file: relative to the --path root, else the path as given."""
+
+    def __init__(self, fallback_root: str | None = None):
+        self.fallback = os.path.abspath(fallback_root) if fallback_root else None
+        self.cache: dict[str, str | None] = {}
+
+    def root_of(self, folder: str) -> str | None:
+        chain, f, found = [], folder, None
+        while True:
+            if f in self.cache:
+                found = self.cache[f]
+                break
+            chain.append(f)
+            if os.path.exists(os.path.join(f, ".git")):
+                found = f
+                break
+            parent = os.path.dirname(f)
+            if parent == f:
+                break
+            f = parent
+        for c in chain:
+            self.cache[c] = found
+        return found
+
+    def __call__(self, path: str) -> str:
+        full = os.path.abspath(path)
+        root = self.root_of(os.path.dirname(full)) or self.fallback
+        if root is None:
+            return path.replace("\\", "/")
+        return os.path.relpath(full, root).replace("\\", "/")
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if "--selftest" in argv:
@@ -970,6 +1808,7 @@ def main() -> int:
         skip_suffix = (".min.js", ".min.css", ".lock", "-lock.json", ".bundle.js")
         MAX = 1_000_000
         paths = []
+        judged = RepoRelative(fallback_root=root)
         for dp, dns, fns in os.walk(root):  # not a corpus walk: secrets anywhere matter
             dns[:] = [d for d in dns if d not in skip_d]
             for f in fns:
@@ -986,9 +1825,12 @@ def main() -> int:
         working = True
     elif "--stdin" in argv:
         paths = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]
+        judged = RepoRelative()
     elif named:
         paths = named
+        judged = RepoRelative()
     else:
+        judged = None                                # staged paths are repository-relative already
         try:
             staged = staged_entries()
         except Unreadable as exc:
@@ -1009,7 +1851,12 @@ def main() -> int:
             n_binary += 1
             continue
         n_files += 1
-        sec, pub = scan(p.replace("\\", "/"), text)
+        shown = p.replace("\\", "/")
+        rel = judged(p) if judged is not None else shown
+        sec, pub = scan(rel, text)
+        if rel != shown:                             # judged by its repository path, named by the path given
+            sec = [shown + s[len(rel):] for s in sec]
+            pub = [shown + s[len(rel):] for s in pub]
         for f in sec:
             n_sec += 1
             print(f"  SECRET  {f}")
