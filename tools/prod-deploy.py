@@ -78,6 +78,10 @@ def _find_route_crawl(repo: str):
     return None
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from crawl_verdict import crawl_failure as _crawl_failure  # noqa: E402  (TIER2 L365; its own --selftest)
+
+
 if "--where-is-crawl" in sys.argv:
     # Prover for the resolution above: exit 0 only when the crawl script resolves.
     # Run it from Windows AND via `wsl bash -lc` — the second is the one that failed.
@@ -410,9 +414,9 @@ for _engine in _CANDIDATES:
                          "python ~/.claude/skills/route-crawl/route_crawl.py  (or set CLAUDE_SKILLS_DIR).")
             print("  script: " + _crawl, flush=True)
             _cenv = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-            if subprocess.run([sys.executable, _crawl], cwd=_repo, env=_cenv).returncode != 0:
-                sys.exit("DEPLOYED, BUT A ROUTE IS RETURNING 5xx. The files are already live "
-                         "— fix forward, or roll back from the backup named above.")
+            _crawl_said = _crawl_failure(subprocess.run([sys.executable, _crawl], cwd=_repo, env=_cenv).returncode)
+            if _crawl_said:
+                sys.exit(_crawl_said)
         sys.exit(_rc_deploy)
 else:
     sys.exit("prod-deploy engine not found. Looked in:" + "".join(
