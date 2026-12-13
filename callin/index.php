@@ -160,7 +160,7 @@ $h = static fn(string $s): string => htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
   <p class="next">Next show: <strong><?= $h($nextLabel) ?></strong></p>
   <p class="cd" id="cd" data-utc="<?= $h($next->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s\Z')) ?>"></p>
   <p>The line opens the moment the show goes live. Bring your pitch — we check it in public.
-     Talk · debate · agree · disagree.</p>
+     If the claim is true, demonstrate it, right now.</p>
 <?php else: ?>
   <p class="next">No show on the calendar in the next three weeks.</p>
   <p>Watch the channel for the next date. When the show goes live, this door opens.</p>
