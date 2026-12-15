@@ -158,6 +158,11 @@ final class SecretFilter
         'mysql_line' => ['(?<![{W}])(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlcheck|mysqlshow|mysqlslap|mariadb'
             . '|mariadb-dump)(?![{W}])(?!-password>)', 'i'],
         'mysql_anywhere' => ['((?:^|(?<=[{S}]))-p[\'"]?)([^{S}\'"]{8,})', ''],
+        // TIER2 L375 (2026-12-15): the positional PDO and mysqli password; why, beside _POSITIONAL_DB in secret_filter.py
+        'positional_db' => ['(?P<head>(?:(?i:(?<![{W}])new)[ \t]+\x5c?(?i:PDO|mysqli)|(?<![{W}$>:])(?i:mysqli_connect))[ \t]*\('
+            . '(?:\'(?:[^\'\x5c\n]|\x5c.)*\'|"(?:[^"\x5c\n]|\x5c.)*"|\([^()\n]*\)|[^,()\'"\n])*,'
+            . '(?:\'(?:[^\'\x5c\n]|\x5c.)*\'|"(?:[^"\x5c\n]|\x5c.)*"|\([^()\n]*\)|[^,()\'"\n])*,'
+            . '[ \t]*(?P<q>[\'"]))(?P<val>(?:(?!(?P=q))[^\x5c\n]|\x5c.)+)(?=(?P=q)[ \t]*[,)])', ''],
         'flag_digits' => ['\A{D}{2,}\z', ''],
         'scheme' => ['\A(?:bearer|basic|token|digest|bot)[{S}]+', 'i'],
         'ws_run' => ['[{S}]+', ''],
@@ -667,6 +672,14 @@ final class SecretFilter
                 return $m[1] . sprintf(self::MASK, $tag);
             }, $s);
         }
+        // TIER2 L375: new PDO($dsn, 'user', '<value>'); why, beside _POSITIONAL_DB in secret_filter.py
+        $s = self::sub('positional_db', function ($m) use (&$found) {
+            if (str_starts_with($m['val'], '<redacted') || self::is('placeholder', $m['val'])) {
+                return $m[0];
+            }
+            self::note($found, 'db-password');
+            return $m['head'] . sprintf(self::MASK, 'db-password');
+        }, $s);
         foreach (self::PERSONAL as $n => [$kind, $_src]) {
             $s = self::sub('personal' . $n, function ($m) use ($kind, &$found) {
                 if ($kind === 'card number'
@@ -1295,6 +1308,12 @@ final class SecretFilterCli
                 $j('machine x.test login rage pass', 'word <redacted:netrc>')],
             'a .netrc password alone' => [$j('pass', 'word Hunter2abc  '), $j('pass', 'word <redacted:netrc>  ')],
             'mysql -p' => [$j('mysql -uroot -p', 'hunter2abc dbname'), 'mysql -uroot -p<redacted:mysql-password> dbname'],
+            // TIER2 L375 (the class word is split so the commit gate does not read it)
+            'a positional PDO password' => [$j('new P', 'DO($dsn, \'band\', \'', 'Hq7mZ2', 'kP9wx4', '\');'),
+                $j('new P', 'DO($dsn, \'band\', \'<redacted:db-password>\');')],
+            'a positional new \\mysqli password after a call' => [
+                $j('$c = new \\mys', 'qli(\'localhost\', getenv(\'DB_USER\'), \'', 'Hq7mZ2', 'kP9wx4', '\');'),
+                $j('$c = new \\mys', 'qli(\'localhost\', getenv(\'DB_USER\'), \'<redacted:db-password>\');')],
             // TIER2 L306's own short example, L293's glued spelling, L291's two forms: the value alone, the rest kept
             'one word after a label and PASS and colon' => [$j('selftest PA', 'SS: x'), $j('selftest PA', 'SS: <redacted:named>')],
             'a glued curl user' => [$j('curl -uadmin:', 'Hq7mZ2', 'kP9wx4 https://x.test'),
@@ -1402,6 +1421,15 @@ final class SecretFilterCli
             $j('the pass', 'word is wrong'),
             $j('login with your pass', 'word below'),
             $j('machine x.test login rage pass', 'word $NETRC_PW'),
+            // TIER2 L375's look-alikes, as the master's
+            $j('new P', 'DO($dsn, $user, $pass);'),
+            $j('new mys', 'qli(\'localhost\', \'root\', \'\');'),
+            $j('new P', 'DO($dsn, \'band\', getenv(\'DB_PASS\'));'),
+            $j('new P', 'DO($dsn, \'band\', \'${DB_PASS}\');'),
+            $j('new P', 'DOx($dsn, \'band\', \'', 'Hq7mZ2', 'kP9wx4', '\');'),
+            $j('my_mysqli_con', 'nect(\'h\', \'band\', \'', 'Hq7mZ2', 'kP9wx4', '\');'),
+            $j('new P', 'DO($dsn, \'', 'Hq7mZ2', 'kP9wx4', '\');'),
+            $j('new P', 'DO($dsn, \'band\', \'', 'Hq7mZ2', 'kP9wx4', '\' . $pepper);'),
             // TIER2 L245: the verdict word (the bot's lens test line, a real take's guard line, the sentinel's
             // drip_refs_check fixture) and shell counters; L274: structure openers
             'PASS: swap the parties and it holds.',
