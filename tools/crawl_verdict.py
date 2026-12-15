@@ -76,6 +76,7 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     import pathlib  # no script prints a secret (founder, 2026-11-29)
     _sf = [p / "tools" for p in pathlib.Path(__file__).resolve().parents] + [pathlib.Path.home() / ".claude" / "skills" / "tools"]
+    _sf += sorted(pathlib.Path("/mnt").glob("*/Users/*/.claude/skills/tools"))  # WSL: the Windows home
     sys.path[:0] = [str(p) for p in _sf if (p / "secret_filter.py").is_file()][:1]
     try:
         import secret_filter; secret_filter.install()
