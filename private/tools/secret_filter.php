@@ -85,6 +85,11 @@ final class SecretFilter
         'timeout', 'retries', 'seconds', 'secs', 'minutes', 'hours', 'days', 'rounds', 'bits'];
     const FILE_EXT = 'py|pyw|php|js|mjs|ts|tsx|jsx|json|jsonl|md|txt|log|sh|bash|ps1|yml|yaml|sql|html?|css|xml|ini'
         . '|cfg|toml|rb|go|rs|java|kt|c|h|cpp|hpp|cs|bat|cmd|csv|lock|snapshot';
+    // TIER2 L452 (and L241): secret_filter.py's _PATH_EXTS, word for word (its _path_masked says why)
+    const PATH_EXT = 'pdf|jpe?g|png|gif|webp|svg|ico|bmp|tiff?|heic|avif|mp[34]|m4[av]|mov|webm|mkv|avi|wav|ogg|flac|aac'
+        . '|zip|tar|gz|tgz|bz2|xz|7z|rar|docx?|xlsx?|pptx?|odt|ods|csv|tsv|xml|html?|css|js|mjs|ts|tsx|jsx|json'
+        . '|jsonl|txt|md|log|py|php|sh|ps1|sql|ya?ml|ini|cfg|conf|toml|bak|tmp|lock|pem|crt|key|ttf|otf|woff2?'
+        . '|eot|srt|vtt|psd|exe|msi|dll|bin|dat|sqlite';
 
     // The patterns, each the Python one with its classes spelled out: {S} is Python's \s, {W} the word characters
     // of Python's \b, {D} and {DC} its \d (as an atom and inside a class), {ELL} the ellipsis. set() fills them
@@ -113,6 +118,8 @@ final class SecretFilter
         'verdict_punct' => ['\A(?:-{1,2}|&|/)\z', ''],
         'verdict_masked' => ['\A[("\']*<redacted:[a-z-]+>[.,;:!?)"\']*\z', ''],
         'run' => ['[A-Za-z0-9+/=_\-]{20,}', ''],
+        'path_ext' => ['^\.(?:' . self::PATH_EXT . ')(?![A-Za-z0-9_\-(])', ''],
+        'long_piece' => ['[A-Za-z0-9]{20,}', ''],
         'ident_piece' => ['\A(?:[a-z0-9]+|[A-Z0-9]+|' . self::HUMPS . '|[a-z]+' . self::HUMPS . ')\z', ''],
         'dash_split' => ['[-_]', ''],
         'safe_urls' => ['https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9\-]+', ''],
@@ -444,6 +451,26 @@ final class SecretFilter
         return false;
     }
 
+    /** TIER2 L452 (and L241): secret_filter.py's _path_masked, word for word (it says why). */
+    private static function pathMasked(string $run, string $rest): ?string
+    {
+        if (!str_contains($run, '/') || str_contains($run, '+') || str_contains($run, '=')
+            || str_starts_with($run, '//') || !self::is('path_ext', $rest)) {
+            return null;
+        }
+        $out = [];
+        foreach (explode('/', $run) as $seg) {
+            if ($seg !== '' && self::looksRandom($seg)) {
+                $out[] = sprintf(self::MASK, 'random');
+            } elseif ($seg === '' || (self::wordish($seg) && !self::is('long_piece', $seg))) {
+                $out[] = $seg;
+            } else {
+                return null;
+            }
+        }
+        return implode('/', $out);
+    }
+
     private static function valueExempt(string $value, string $kind): bool
     {
         $v = self::strip($value);
@@ -727,7 +754,7 @@ final class SecretFilter
         foreach ($mm[0] as [$t, $o]) {
             $safe[] = [$o, $o + strlen($t)];
         }
-        return self::sub('run', function ($m) use ($safe, &$found) {
+        return self::sub('run', function ($m) use ($safe, &$found, $s) {
             [$t, $o] = $m[0];
             foreach ($safe as [$a, $b]) {
                 if ($a <= $o && $o < $b) {
@@ -738,7 +765,7 @@ final class SecretFilter
                 return $t;
             }
             self::note($found, 'random');
-            return sprintf(self::MASK, 'random');
+            return self::pathMasked($t, substr($s, $o + strlen($t))) ?? sprintf(self::MASK, 'random');
         }, $s, PREG_OFFSET_CAPTURE);
     }
 
@@ -1334,6 +1361,36 @@ final class SecretFilterCli
             $twice = $twice && secret_filter_redact(secret_filter_redact($line)) === $want;
         }
         $check('the curl mask tag left by a first pass does not make a second pass read glued text (twice is once)', $twice);
+        // TIER2 L452 (and L241): secret_filter.py's paths cases, word for word
+        $paths = [
+            'a random file name' => [$j('[prod-ahead] public_html/uploads/', 'Kq7Lm2Np4Rs8', 'Tv3Wx6Yz9Bc5Df1G', '.pdf'),
+                '[prod-ahead] public_html/uploads/<redacted:random>.pdf'],
+            'a random folder mid-path' => [$j('ops-backups/', 'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '/notes.txt'),
+                'ops-backups/<redacted:random>/notes.txt'],
+            'two random segments' => [$j('media/', 'Pq2Rs7Tu4Vw9', 'Xy3Za8Bc/', 'Fg5Hj1Kl8Mn3', 'Pq6Rs0Tu', '.jpg'),
+                'media/<redacted:random>/<redacted:random>.jpg'],
+            'a leading slash, a doubled slash and a 0 folder' => [$j('/home/u//0/', 'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '.png'),
+                '/home/u//0/<redacted:random>.png'],
+            'base64 with slashes and no extension' => [$j('seen qzv/', 'Mn4Bv7Cx2Zl9', 'Kj6Hg3Fd8Sa5', 'Qw1Er0Ty7Ui',
+                '/wxk here'), 'seen <redacted:random> here'],
+            'base64 with slashes before a method call' => [$j('x = qzv/', 'Mn4Bv7Cx2Zl9', 'Kj6Hg3Fd8Sa5', 'Qw1Er0Ty7Ui',
+                '/wxk.strip()'), 'x = <redacted:random>.strip()'],
+            'a run marked by +' => [$j('qzv/', 'Ab1Cd2Ef3Gh4', '+', 'Ij5Kl6Mn7Op8Qr9', '/wxk.txt'), '<redacted:random>.txt'],
+            'a piece that is no plain name' => [$j('up/aB3dE5f/', 'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '.pdf'),
+                '<redacted:random>.pdf'],
+            'an upper-case extension' => [$j('camera/roll/', 'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '.JPG'), '<redacted:random>.JPG'],
+            'a long hex piece beside a random file name' => [$j('share/', '9f2c4e7a1b3d5f6e8a0c', '2b4d6f8e0a1c3e5b7d9f/',
+                'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '.pdf'), '<redacted:random>.pdf'],
+            "a URL's host part" => [$j('get https:', '//Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', 'Pq2Rs7Tu4Vw9', '.zip@host'),
+                'get https:<redacted:random>.zip@host'],
+            'a listed extension used as a method call' => [$j('public/up/', 'Hm3Jq8Lp5Nr2', 'Tv7Wx4Zb6Cd9', '.json()'),
+                '<redacted:random>.json()'],
+        ];
+        foreach ($paths as $name => [$line, $want]) {
+            $out = secret_filter_redact($line);
+            $check("L452: $name comes out as written", $out === $want && secret_filter_redact($out) === $out,
+                'as written=' . ($out === $want ? 'True' : 'False'));
+        }
         // TIER2 L240: labelled personal numbers, each joined at run time (no file may hold a labelled number)
         $personal = [
             'bank account number' => [$j('Bank Acc', 'ount #: '), $j('40021', '-77')],
