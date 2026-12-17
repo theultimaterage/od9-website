@@ -677,8 +677,8 @@
     ],
     "_exclude_note": "Large out-of-band media and runtime dirs are omitted from the pre-deploy tar to keep it small and fast. They are also never written by the deploy (excluded from the mapping, and rsync runs without --delete), so nothing that changes goes un-backed-up.",
     "retention_days": 30,
-    "keep_newest": 2,
-    "_keep_newest_note": "2026-12-01 (TIER2 L218): the 30-day age rule alone kept 15 tars of about 0.9 GB each and the shared disk read 91%; the engine now also keeps only the newest N per prefix (prod-deploy phase_prune)."
+    "keep_newest": 5,
+    "_keep_newest_note": "2026-12-01 (TIER2 L218): the 30-day age rule alone kept 15 tars of about 0.9 GB each and the shared disk read 91%; the engine now also keeps only the newest N per prefix (prod-deploy phase_prune). 2026-12-16 (TIER2 L462): 5, on his words \"A deploy go covers pruning, keep the newest five\"; five od9 tars are about 4.4 GB, and the shared disk read 59% (16 GB free of 39 GB) that night."
   },
   "log": {
     "path": "tools/deploy-log.jsonl",
