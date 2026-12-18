@@ -128,9 +128,12 @@ final class SecretFilter
         // TIER2 L293: curl's user flags in every spelling the commit gate refuses (-u and -U spaced or glued, the letter
         // ending a group of short flags, --user and --proxy-user with a space or =); a glued one only on a line that
         // names curl (lineRules asks curl_line). curl's manual, the reasons and the residue are beside _CURL_USER there.
-        'curl_user' => ['((?<![A-Za-z0-9\-])(?:-[A-Za-z]{0,6}[uU][{S}]+|--(?:proxy-)?user(?:[{S}]+|=))[\'"]?[^:{S}\'"]+:)'
+        // Slack's incoming-webhook URL (TIER2 L455): everything after the path's first segment is masked. See Python.
+        'slack_hook' => ['(hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/)([A-Za-z0-9_\-/]{8,})', 'i'],
+        // The user's name never starts with this filter's own mask (TIER2 L455; see Python).
+        'curl_user' => ['((?<![A-Za-z0-9\-])(?:-[A-Za-z]{0,6}[uU][{S}]+|--(?:proxy-)?user(?:[{S}]+|=))[\'"]?(?!<redacted:)[^:{S}\'"]+:)'
             . '([^{S}\'"]+)', ''],
-        'curl_glued' => ['((?<![A-Za-z0-9\-])-[A-Za-z]{0,6}[uU][\'"]?[^:{S}\'"]+:)([^{S}\'"]+)', ''],
+        'curl_glued' => ['((?<![A-Za-z0-9\-])-[A-Za-z]{0,6}[uU][\'"]?(?!<redacted:)[^:{S}\'"]+:)([^{S}\'"]+)', ''],
         'curl_line' => ['(?<![{W}])curl(?![{W}])(?!-password>)', 'i'],   // the mask tag is not the word (see Python)
         'bearer' => ['((?<![{W}])(?:[Bb]earer|BEARER)[{S}]+)([A-Za-z0-9._~+/=\-]{12,})', ''],
         'basic' => ['((?<![{W}])(?:[Bb]asic|BASIC)[{S}]+)([A-Za-z0-9+/]{12,}={0,2})', ''],
@@ -174,8 +177,9 @@ final class SecretFilter
         'scheme' => ['\A(?:bearer|basic|token|digest|bot)[{S}]+', 'i'],
         'ws_run' => ['[{S}]+', ''],
         'strip' => ['\A[{S}]+|[{S}]+\z', ''],
-        'pem_begin' => ['-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', ''],
-        'pem_end' => ['-----END [A-Z0-9 ]*PRIVATE KEY-----', ''],
+        // PGP's armour reads "PGP PRIVATE KEY BLOCK" (TIER2 L455): the same block rule, one optional word.
+        'pem_begin' => ['-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', ''],
+        'pem_end' => ['-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', ''],
         // str.splitlines()'s line ends, as bytes (used only in byte form): \n \v \f \x1c-\x1e, NEL, U+2028, U+2029,
         // and a \r that is not the first half of \r\n
         'lines' => ['(?<=[\n\x0b\x0c\x1c\x1d\x1e])|(?<=\xc2\x85)|(?<=\xe2\x80[\xa8\xa9])|(?<=\r)(?!\n)', ''],
@@ -681,7 +685,8 @@ final class SecretFilter
                 self::note($found, 'env');
             }
         }
-        foreach ([['url_password', 'url-password'], ['webhook', 'webhook'], ['curl_user', 'curl-password'],
+        foreach ([['url_password', 'url-password'], ['webhook', 'webhook'], ['slack_hook', 'webhook'],
+                  ['curl_user', 'curl-password'],
                   ['curl_glued', 'curl-password'], ['bearer', 'bearer'], ['basic', 'basic-auth'],
                   ['netrc', 'netrc'], ['netrc_alone', 'netrc'], ['mysql_password', 'mysql-password'],
                   ['mysql_anywhere', 'mysql-password']] as [$key, $tag]) {
@@ -1206,6 +1211,13 @@ final class SecretFilterCli
             'a password in a URL' => [$j('https://user:', 'p4ssw0rdX@example.test/x'), 'p4ssw0rdX'],
             'a Discord webhook token' => [$j('https://discord.com/api/webhooks/123456789012345678/', 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0'),
                 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0'],
+            // TIER2 L455 (see Python): a Slack webhook's short or lowercase key, and a NAMED AWS secret key
+            'a Slack webhook URL with a short key' => [$j('https://hooks.sl', 'ack.com/services/T0AB1CD2E/B0FG3HI4J/',
+                'Hq7m', 'Z2kP9wx4'), $j('Hq7m', 'Z2kP9wx4')],
+            'a Slack webhook URL with a lowercase key' => [$j('https://hooks.sl', 'ack.com/services/T0AB1CD2E/B0FG3HI4J/',
+                'abcdefgh', 'ijklmnopqrstuvwx'), $j('abcdefgh', 'ijklmnopqrstuvwx')],
+            'a named AWS secret key' => [$j('aws_secret_access_', 'key = wJalrXUt', 'nFEMI/K7MD', 'ENG/bPxRfi', 'CYEXAMPLEKEY'),
+                $j('nFEMI/K7MD', 'ENG/bPxRfi')],
             'a token in a query string' => [$j('https://x.test/cb?access_', 'token=abc123DEF456&state=ok'), 'abc123DEF456'],
             'a random value under a bare key' => [$j('"key": "', 'aB3dE6gH9jK2mN5pQ8sT"'), 'aB3dE6gH9jK2mN5pQ8sT'],
             'a camelCase token name' => [$j('accessTok', 'en: Zz9Yy8Xx7Ww6'), 'Zz9Yy8Xx7Ww6'],
@@ -1441,6 +1453,22 @@ final class SecretFilterCli
             && str_ends_with($out, "after\n") && substr_count($out, '<redacted:private-key>') === 4);
         $oneLine = $j('"private_key": "', $pemLines[0], '\\nMIIEvQIBADANBg\\n', $pemLines[3], '"');
         $check('a PEM key escaped on one JSON line is masked', !str_contains(secret_filter_redact($oneLine), 'MIIEvQIBADANBg'));
+        // TIER2 L455 (see Python): a PGP private key block, and a spaced -u before a mask.
+        $pgpBody = ['Version: Example 1', 'lQOYBGexample', 'wordsthatlooklikeprose and more', '=x7Qk'];
+        $pgp = array_merge([$j('-----BEGIN PGP PRIV', 'ATE KEY BLOCK-----')], $pgpBody, [$j('-----END PGP PRIV', 'ATE KEY BLOCK-----')]);
+        $out = secret_filter_redact("before\n" . implode("\n", $pgp) . "\nafter\n");
+        $pgpClean = true;
+        foreach ($pgpBody as $b) {
+            $pgpClean = $pgpClean && !str_contains($out, $b);
+        }
+        $check('every line of a PGP private key block is masked and the lines around it kept',
+            $pgpClean && str_starts_with($out, "before\n") && str_ends_with($out, "after\n")
+            && substr_count($out, '<redacted:private-key>') === 6);
+        foreach (['sort -u ', 'python -u ', 'curl -sSu ', 'curl -u'] as $cmd) {     // the last one is glued to the mask
+            $line = $cmd . '<redacted:random> tail';
+            $check(trim($cmd) . ' before a mask leaves the mask as it is', secret_filter_redact($line) === $line,
+                secret_filter_redact($line));
+        }
         $benign = [
             'C:/Users/Rage/Documents/NCZ-Content-Pipelines/src/pipeline1/highlight_scorer.py:262',
             'C:\\Users\\Rage\\AppData\\Local\\Temp\\claude\\5b6e7f11f1cd7b56\\scratchpad',
