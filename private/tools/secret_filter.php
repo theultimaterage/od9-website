@@ -455,6 +455,21 @@ final class SecretFilter
         return false;
     }
 
+    /** TIER2 L489: secret_filter.py's _aws_shaped, word for word (it says why and what was measured). */
+    private static function awsShaped(string $run, string $rest): bool
+    {
+        if (preg_match('/^[A-Za-z0-9+\/]{40}$/D', $run) !== 1 || (!str_contains($run, '/') && !str_contains($run, '+'))
+            || !self::mixed($run) || preg_match('/^\.[A-Za-z0-9]{1,5}\b/', $rest) === 1) {
+            return false;
+        }
+        foreach (preg_split('/[\/+]/', $run) as $p) {
+            if (strlen($p) >= 6 && !self::wordish($p) && !self::is('hexlike', $p, $m, 0, 0, false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** TIER2 L452 (and L241): secret_filter.py's _path_masked, word for word (it says why). */
     private static function pathMasked(string $run, string $rest): ?string
     {
@@ -766,7 +781,7 @@ final class SecretFilter
                     return $t;
                 }
             }
-            if (!self::randomRun($t)) {
+            if (!(self::randomRun($t) || self::awsShaped($t, substr($s, $o + strlen($t))))) {
                 return $t;
             }
             self::note($found, 'random');
@@ -1217,6 +1232,8 @@ final class SecretFilterCli
             'a Slack webhook URL with a lowercase key' => [$j('https://hooks.sl', 'ack.com/services/T0AB1CD2E/B0FG3HI4J/',
                 'abcdefgh', 'ijklmnopqrstuvwx'), $j('abcdefgh', 'ijklmnopqrstuvwx')],
             'a named AWS secret key' => [$j('aws_secret_access_', 'key = wJalrXUt', 'nFEMI/K7MD', 'ENG/bPxRfi', 'CYEXAMPLEKEY'),
+                $j('nFEMI/K7MD', 'ENG/bPxRfi')],
+            'an AWS secret key standing alone' => [$j('wJalrXUt', 'nFEMI/K7MD', 'ENG/bPxRfi', 'CYEXAMPLEKEY'),
                 $j('nFEMI/K7MD', 'ENG/bPxRfi')],
             'a token in a query string' => [$j('https://x.test/cb?access_', 'token=abc123DEF456&state=ok'), 'abc123DEF456'],
             'a random value under a bare key' => [$j('"key": "', 'aB3dE6gH9jK2mN5pQ8sT"'), 'aB3dE6gH9jK2mN5pQ8sT'],
