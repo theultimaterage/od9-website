@@ -20,10 +20,11 @@
  * owner offda9:offda9.
  */
 
-$_od9_mail_is_local = (
-    in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1'], true)
-    || (PHP_OS_FAMILY === 'Windows' && strpos(__DIR__, 'xampp') !== false)
-);
+// Local or production comes from where this file sits, never from the request (TIER2 L427, 2026-12-19):
+// a server name can be the request's own Host header, and local here sends every mail to the file sink
+// instead. The same path test as config/database.php and includes/env.php's od9_is_local();
+// tests/test_environment_ignores_the_request.php pins it.
+$_od9_mail_is_local = stripos(__DIR__, 'xampp') !== false;
 
 // Sender identity (same on both environments).
 define('MAIL_FROM_EMAIL', 'noreply@offda9.com');

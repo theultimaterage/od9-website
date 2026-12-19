@@ -61,3 +61,6 @@ callin/state.json
 # source; a clip or a Reel cover placed there while testing is never committed.
 ncz-media/*.mp4
 ncz-media/*.jpg
+# The local board preview harness fakes the founder's admin session: it never enters git or the server
+# (TIER2 L427; tools/prod-deploy-config.v2.json excludes it as well).
+dashboard/_board_preview.php

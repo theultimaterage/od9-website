@@ -2,8 +2,8 @@
 /**
  * Database Configuration - OD9
  *
- * Environment-aware: detects local XAMPP vs prod cPanel via SERVER_NAME +
- * filesystem path. Local uses XAMPP's root/no-password default with the
+ * Environment-aware: detects local XAMPP vs prod cPanel by the filesystem
+ * path alone, never the request (TIER2 L427). Local uses XAMPP's root/no-password default with the
  * od9_tickets db; prod uses the offda9_od9admin user with the prod db.
  *
  * Same file ships to both environments. The detection is the only switch.
@@ -15,10 +15,13 @@
  * recurring "Access denied" noise on every dev hit).
  */
 
-$_od9_is_local = (
-    in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1'], true)
-    || (PHP_OS_FAMILY === 'Windows' && strpos(__DIR__, 'xampp') !== false)
-);
+// Local or production comes from where this file sits, never from the request (TIER2 L427, 2026-12-19).
+// Until then a server name of localhost or 127.0.0.1 also meant local, and a server name can be the
+// request's own Host header: local means DEBUG_MODE on and XAMPP's root database settings. Only a checkout
+// under xampp is local (/home/offda9 never is): the test includes/env.php's od9_is_local() makes and the one
+// L426 gave the band, written out here so this file needs nothing beside it.
+// tests/test_environment_ignores_the_request.php pins it.
+$_od9_is_local = stripos(__DIR__, 'xampp') !== false;
 
 define('ENVIRONMENT', $_od9_is_local ? 'local' : 'production');
 define('DEBUG_MODE', $_od9_is_local);
