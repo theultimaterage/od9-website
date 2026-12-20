@@ -427,17 +427,28 @@ function builder_findings(string $path, string $code): array
     if (preg_match('/od9_unsubscribe_(?:url|header)\s*\((?:[^()]|\([^()]*\))*,\s*(?:\'\'|"")\s*\)/', $code) === 1) {
         $out[] = "{$path}: asks the helper for a link with an empty key (an unsigned link)";
     }
-    // A value handed in is the helper's call, or a variable this file set from the helper's call.
-    $fromHelper = static function (string $rhs, string $helper) use ($code): bool {
+    // A value handed in is the helper's call, or a variable this file set from the helper's call; or, in the
+    // mail transport (od9_send_mail, od9_send_via_platform), the caller's own option passed on unchanged:
+    // $opts['<key>'] or a variable set from it. That is a forward, not a build, and it is safe because every
+    // caller that sets the option is scanned here itself (TIER2 L322, 2026-12-20).
+    $fromHelper = static function (string $rhs, string $helper, string $key = '') use ($code): bool {
         if (strpos($rhs, $helper . '(') !== false) {
             return true;
         }
-        return preg_match('/^\s*(\$\w+)\s*,?\s*$/', $rhs, $v) === 1
-            && preg_match('/' . preg_quote($v[1], '/') . '\s*=\s*' . preg_quote($helper, '/') . '\(/', $code) === 1;
+        $opt = '\$opts\[[\'"]' . preg_quote($key, '/') . '[\'"]';
+        if ($key !== '' && preg_match('/^\s*(?:\(string\)\s*)?' . $opt . '\s*$/', $rhs) === 1) {
+            return true;
+        }
+        if (preg_match('/^\s*(\$\w+)\s*,?\s*$/', $rhs, $v) !== 1) {
+            return false;
+        }
+        $var = preg_quote($v[1], '/');
+        return preg_match('/' . $var . '\s*=\s*' . preg_quote($helper, '/') . '\(/', $code) === 1
+            || ($key !== '' && preg_match('/' . $var . '\s*=\s*' . $opt . '\]/', $code) === 1);
     };
     if (preg_match_all('/[\'"]list_unsubscribe[\'"]\s*(?:=>|\]\s*=(?!=))([^;\]]*)/s', $code, $m)) {
         foreach ($m[1] as $rhs) {
-            if (!$fromHelper($rhs, 'od9_unsubscribe_header')) {
+            if (!$fromHelper($rhs, 'od9_unsubscribe_header', 'list_unsubscribe')) {
                 $out[] = "{$path}: hands in a List-Unsubscribe that is not od9_unsubscribe_header()";
             }
         }
@@ -461,6 +472,12 @@ ok(builder_findings('x.php', "\$u = 'https://offda9.com/unsubscribe.php?email=' 
    && builder_findings('x.php', "\$h = od9_unsubscribe_header(trim(\$r['email']));") === []
    && builder_findings('x.md', "Click https://offda9.com/unsubscribe.php?email={{EMAIL}} to leave") !== [],
    'builder scan detector: finds a hand-built link (in PHP or a mail body), a hand-built header, a hand-built unsubscribe_url and the helper asked with an empty key, and passes the helper\'s');
+ok(builder_findings('x.php', "\$u = \$opts['list_unsubscribe'] ?? null; f(['list_unsubscribe' => \$u]);") === []
+   && builder_findings('x.php', "\$p['list_unsubscribe'] = (string) \$opts['list_unsubscribe'];") === []
+   && builder_findings('x.php', "\$u = \$_GET['u']; f(['list_unsubscribe' => \$u]);") !== []
+   && builder_findings('x.php', "\$p['list_unsubscribe'] = \$opts['other'];") !== []
+   && builder_findings('x.php', "\$p['list_unsubscribe'] = '<' . \$opts['list_unsubscribe'] . '>';") !== [],
+   'builder scan detector: the transport passing on its caller\'s own list_unsubscribe is a forward, not a build (TIER2 L322); a value from anywhere else is still refused');
 
 /** Every file the site ships or a sender runs from, found by walking the tree (a copy has no .git), secrets left out. */
 function site_files(): array

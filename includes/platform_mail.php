@@ -182,21 +182,14 @@ if (!function_exists('od9_platform_email_test')) {
     }
 }
 
-if (!function_exists('od9_send_via_platform')) {
+if (!function_exists('od9_platform_send_payload')) {
     /**
-     * Send an OD9 email through the platform engine.
-     *
-     * @param string $to        Recipient.
-     * @param string $subject   Subject (<=500 chars).
-     * @param string $body_html Rendered INNER card HTML (OD9 markdown pipeline output) —
-     *                          NOT od9_email_layout()-wrapped; the template adds the shell.
-     * @param array  $opts      title, preheader, transmission ('07 / 33'),
-     *                          unsubscribe_url (default offda9 unsubscribe), cta_label,
-     *                          cta_url, track (bool, default true),
-     *                          template (default 'od9-transmission'), dry_run (bool).
-     * @return array Endpoint response: {success, tracking_id, queue_id, status, http, error?}.
+     * The signed body od9_send_via_platform() posts to the engine, built apart from the post so a test can
+     * read it. list_unsubscribe is od9's own List-Unsubscribe value (od9_unsubscribe_header(): the signed
+     * link, then the mailto); the engine forwards it as the header pair and signs nothing (TIER2 L322,
+     * 2026-12-20: until then mail on this route carried no List-Unsubscribe header at all).
      */
-    function od9_send_via_platform(string $to, string $subject, string $body_html, array $opts = []): array
+    function od9_platform_send_payload(string $to, string $subject, string $body_html, array $opts = []): array
     {
         $vars = [
             'body_html' => $body_html,
@@ -219,6 +212,31 @@ if (!function_exists('od9_send_via_platform')) {
             'track'    => array_key_exists('track', $opts) ? (bool) $opts['track'] : true,
             'vars'     => $vars,
         ];
+        if (!empty($opts['list_unsubscribe'])) {
+            $payload['list_unsubscribe'] = (string) $opts['list_unsubscribe'];
+        }
+        return $payload;
+    }
+}
+
+if (!function_exists('od9_send_via_platform')) {
+    /**
+     * Send an OD9 email through the platform engine.
+     *
+     * @param string $to        Recipient.
+     * @param string $subject   Subject (<=500 chars).
+     * @param string $body_html Rendered INNER card HTML (OD9 markdown pipeline output) —
+     *                          NOT od9_email_layout()-wrapped; the template adds the shell.
+     * @param array  $opts      title, preheader, transmission ('07 / 33'),
+     *                          unsubscribe_url (default offda9 unsubscribe), cta_label,
+     *                          cta_url, track (bool, default true),
+     *                          template (default 'od9-transmission'), dry_run (bool),
+     *                          list_unsubscribe (od9's List-Unsubscribe value; sent as the header pair).
+     * @return array Endpoint response: {success, tracking_id, queue_id, status, http, error?}.
+     */
+    function od9_send_via_platform(string $to, string $subject, string $body_html, array $opts = []): array
+    {
+        $payload = od9_platform_send_payload($to, $subject, $body_html, $opts);
         return od9_platform_email_post($payload, !empty($opts['dry_run']));
     }
 }

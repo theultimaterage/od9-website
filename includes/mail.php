@@ -90,6 +90,9 @@ function od9_send_mail(string $to, string $subject, string $html, array $opts = 
                     'template' => 'passthrough',
                     'track'    => true,   // ON via offda9.com/t/ tracking domain (2026-06-14)
                     'title'    => $opts['title'] ?? $subject,
+                    // the caller's signed List-Unsubscribe value; the engine sends it as the header
+                    // pair (TIER2 L322: until 2026-12-20 this route dropped it)
+                    'list_unsubscribe' => $listUnsub,
                 ]);
                 if (!empty($_r['success'])) {
                     return true;
