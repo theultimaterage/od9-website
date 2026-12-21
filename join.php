@@ -28,7 +28,7 @@ body{background:var(--d);background-image:linear-gradient(45deg,#111 25%,transpa
 <section class="grid">
 <article class="card"><h2>THE DISCORD</h2>
 <p>This is where the real conversations happen. Think Tank sessions, NCZ post-show breakdowns, community coordination, and the ASCEND progression system that tracks your actual contribution to the movement.</p>
-<ul><li>Think Tank discussions (Mon/Wed/Thu/Sat)</li><li>NCZ post-stream analysis</li><li>ASCEND tier progression</li><li>Movie nights, game nights, real community</li></ul></article>
+<ul><li>Think Tank discussions (daily)</li><li>NCZ post-stream analysis</li><li>ASCEND tier progression</li><li>Movie nights, game nights, real community</li></ul></article>
 <article class="card"><h2>THE ASCEND PATH</h2>
 <p>Five tiers of growth: Observer, Theorist, Architect, Pioneer, Benefactor. You don't buy your way up. You earn it through analysis, contribution, and participation. This is the coordination infrastructure the Manifesto describes, and you're looking at the prototype.</p></article>
 <article class="card"><h2>THE NEWSLETTER</h2>
