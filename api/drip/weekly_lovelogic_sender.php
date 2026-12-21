@@ -8,7 +8,7 @@
  *
  * Cron (Mondays 9 AM CT == 14:00 UTC), run as offda9 so it can read the
  * mode-600 mail secrets:
- *   0 14 * * 1 sudo -u offda9 /opt/cpanel/ea-php82/root/usr/bin/php /home/offda9/public_html/api/drip/weekly_lovelogic_sender.php >> ... 2>&1
+ *   0 14 * * 1 sudo -u offda9 /opt/cpanel/ea-php86/root/usr/bin/php /home/offda9/public_html/api/drip/weekly_lovelogic_sender.php >> ... 2>&1
  *
  * CLI flags:
  *   --week=N           Override calculated week number (1..33)

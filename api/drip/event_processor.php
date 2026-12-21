@@ -8,7 +8,7 @@
  * the enrollments and actually sends mail.
  *
  * Cron suggested:
- *   asterisks/5 * * * *  /opt/cpanel/ea-php82/root/usr/bin/php
+ *   asterisks/5 * * * *  /opt/cpanel/ea-php86/root/usr/bin/php
  *      /home/offda9/public_html/api/drip/event_processor.php
  *      >> /home/ultimaterage/od9-discord-bot/logs/drip_event.log 2>&1
  *

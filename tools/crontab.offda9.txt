@@ -2,7 +2,7 @@
 # `crontab tools/crontab.offda9.txt`, so `crontab -l` there shows this note.
 #
 # od9's drip, api/drip/sender.php and api/drip/event_processor.php, runs every five minutes from the bot box's
-# crontab (ultimaterage, `sudo -u offda9 /opt/cpanel/ea-php82/...`, the bot repo's scripts/crontab.txt, since bot
+# crontab (ultimaterage, `sudo -u offda9 /opt/cpanel/ea-php86/...`, the bot repo's scripts/crontab.txt, since bot
 # f405317 of 2026-05-01). Each run writes OK or FAIL to /home/ultimaterage/od9-discord-bot/health/
 # drip_sender.heartbeat and drip_event_processor.heartbeat, and the bot's cogs/pipeline_monitor.py alerts when
 # one goes stale (15 min) or fails. offda9's other jobs run from there too (the weekly LoveLogic sender, the

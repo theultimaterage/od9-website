@@ -8,7 +8,7 @@
  * further steps exist in the sequence).
  *
  * Cron suggested:
- *   asterisks/5 * * * *  /opt/cpanel/ea-php82/root/usr/bin/php
+ *   asterisks/5 * * * *  /opt/cpanel/ea-php86/root/usr/bin/php
  *      /home/offda9/public_html/api/drip/sender.php
  *      >> /home/ultimaterage/od9-discord-bot/logs/drip_sender.log 2>&1
  *

@@ -3,7 +3,7 @@
  * set_sotw.php — set the Bunker's Song of the Week (CLI-only, idempotent per week).
  *
  * Run on prod (your action — clears the prod-write gate):
- *   sudo -u offda9 /opt/cpanel/ea-php82/root/usr/bin/php \
+ *   sudo -u offda9 /opt/cpanel/ea-php86/root/usr/bin/php \
  *     /home/offda9/public_html/api/soundcloud/set_sotw.php [--dry-run]
  *
  * Owns the song_of_week schema (CREATE IF NOT EXISTS) — the table previously had
