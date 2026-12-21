@@ -720,6 +720,32 @@ CURL_LINE = re.compile(r"(?<!redacted:)\bcurl\b", re.I)
 CURL_USER = re.compile(r"""(?:^|(?<=[\s"'=(\[,`]))(?:-[A-Za-z]{0,6}[uU](\s*)|--(?:proxy-)?user(?:\s+|=))"""
                        r"""['"]?([A-Za-z0-9_.@$\-{}]+):([^\s'"\x00-\x1f\x7f\ufffd]+)""")
 
+# TIER2 L375 (2026-12-11): the positional PDO and mysqli password argument. The L310 sweep found the band's old
+# database password in 44 files and the name rules above read it in 22: in `new PDO($dsn, 'user', '<value>')` the
+# password is the THIRD argument and carries no name for a name rule to match (~/.claude/fleet/keyscan-2026-12-10/
+# l297_shapes.py: `$testPdo = new PDO($testDsn, '<s>', '<V>', $basicOptions);`). This rule reads that position in
+# PDO's constructor (dsn, username, password: https://www.php.net/manual/en/pdo.construct.php) and in mysqli's
+# constructor and mysqli_connect (hostname, username, password: https://www.php.net/manual/en/mysqli.construct.php),
+# both read 2026-12-11. The first two arguments may be anything without a bare comma (a quoted string, a variable,
+# a constant, a concatenation, one call). The third is read only when a quoted literal is the WHOLE argument: a
+# variable ($pass), a call (getenv('DB_PASS')), a constant (DB_PASS) and a concatenation ('pre' . $x) are code, not a
+# value, and an empty string is a local root login. The value is judged by family_value_ok (a placeholder, the
+# generic word, a filler). In every file, tests and prose included: a literal in that position is the exact shape of
+# a real password wherever it stands. Residue: a named argument (password: '...'), mysqli_real_connect and
+# ->real_connect (other positions), a call nested two deep in the first two arguments, and an argument list broken
+# over lines. The bare shapes the sweep also found (a quoted list entry, a Markdown credentials line, an echo) stay
+# out on purpose: no name and no call to anchor them, so no rule without noise.
+_POS_ARG = r"""(?:'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\([^()\n]*\)|[^,()'"\n])*"""
+POSITIONAL_DB = re.compile(r"""(?:(?i:\bnew)[ \t]+\\?(?i:PDO|mysqli)|(?<![\w$>:])(?i:mysqli_connect))[ \t]*\("""
+                           + _POS_ARG + "," + _POS_ARG + r""",[ \t]*(?P<q>['"])(?P<val>(?:(?!(?P=q))[^\\\n]|\\.)*)"""
+                           r"""(?P=q)[ \t]*[,)]""")
+# Code in another language that BUILDS such a line is not one: in Python, "new PDO($dsn, 'u', '" + pw + "')" puts
+# `" + pw + "` in the third position. A value holding the other quote beside a joining operator (. or +) is that
+# (this file's own fixtures were the first eight hits: five open with `" +`, three hold `\" +` or `" + _J(` later).
+# A value that holds a quote with no operator beside it is still read (selftest). Residue: a real password holding
+# a quote right beside a . or a +.
+POSITIONAL_CODE_JOIN = re.compile(r"""["'][ \t]*[.+]|[.+][ \t]*["']""")
+
 # A generic "long high-entropy string" rule was tried here and REMOVED 2026-08-12.
 # Measured on real trees it fired almost exclusively on composer.lock hashes and minified
 # JS — standard artifacts, on every commit. By this file's own standard ("a gate that
@@ -856,6 +882,10 @@ def scan(path: str, text: str) -> tuple[list[str], list[str]]:
                 continue
             if not PLACEHOLDER.search(val) and not CURL_WORD.match(val):
                 secrets.append(f"{path}:{i}: curl -u with a password, {redact(val)}")
+
+        for m in POSITIONAL_DB.finditer(line):                 # TIER2 L375: new PDO($dsn, 'user', '<value>')
+            if not family_value_ok(m.group("val")) and not POSITIONAL_CODE_JOIN.search(m.group("val")):
+                secrets.append(f"{path}:{i}: positional PDO/mysqli password, {redact(m.group('val'))}")
 
         # TIER2 L290 (2026-12-09): the families the output filter masks by where a value sits (rules above).
         for m in URL_PASSWORD.finditer(line):
@@ -1391,6 +1421,27 @@ FIXTURES = [
     # widened one layer while the other alone still refused the older look-alike) ---
     ("ph: unused, then a dot (42c1765 refused it)", "a.php", "token: '" + _J(["unused.", "for.oauth"]) + "',", True),
     ("ph: unused_, then a mixed word", "a.php", "token: '" + _J(["unused_", "Hq7mZ2kP9w"]) + "',", True),
+    # --- TIER2 L375: the positional PDO/mysqli password argument. The first is the L310 sweep's own shape; each
+    # look-alike stands at one edge of the rule and is still judged right ---
+    ("positional PDO, the sweep's shape", "tests/test_db.php",
+     "$testPdo = new PDO($testDsn, 'band', '" + _V12 + "', $basicOptions);", True),
+    ("positional PDO, a built dsn", "db.php",
+     'new PDO("mysql:host=" . DB_HOST . ";dbname=x", ' + "'band', \"" + _V12 + '");', True),
+    ("positional mysqli_connect", "db.php", "$c = mysqli_connect('localhost', 'band', '" + _V12 + "', 'db');", True),
+    ("positional new \\mysqli, a call before", "db.php",
+     "$c = new \\mysqli('localhost', getenv('DB_USER'), '" + _V12 + "');", True),
+    ("positional PDO in a note", "notes.md", "`new PDO($dsn, 'band', '" + _V12 + "')`", True),
+    ("positional: a variable", "db.php", "new PDO($dsn, $user, $pass);", False),
+    ("positional: getenv() holding a literal", "db.php", "new PDO($dsn, 'band', getenv('" + _V12 + "'));", False),
+    ("positional: constants", "db.php", "new mysqli(DB_HOST, DB_USER, " + _J(["DB_", "PASS"]) + ");", False),
+    ("positional: empty (local root)", "db.php", "new mysqli('localhost', 'root', '');", False),
+    ("positional: a literal, then a concatenation", "db.php", "new PDO($dsn, 'band', '" + _V12 + "' . $pepper);", False),
+    ("positional: a placeholder", "db.php", "new PDO($dsn, 'user', 'your_" + _J(["pass", "word"]) + "_here');", False),
+    ("positional: the username position only", "db.php", "new PDO($dsn, '" + _V12 + "');", False),
+    ("positional: another class, PDOx", "db.php", "new PDOx($dsn, 'band', '" + _V12 + "');", False),
+    ("positional: a wrapper, my_mysqli_connect", "db.php", "my_mysqli_connect('h', 'band', '" + _V12 + "');", False),
+    ("positional: Python building the line", "mk.py", "php = \"new PDO($dsn, 'band', '\" + pw + \"');\"", False),
+    ("positional: a value opening with a quote", "db.php", "new PDO($dsn, 'band', '\"" + _V12 + "');", True),
 ]
 
 # One plant per UNIVERSAL label that must hit BY THAT LABEL, and a look-alike that must hit nothing
@@ -1511,6 +1562,7 @@ def selftest(verbose: bool = True) -> bool:
         ("php putenv", "a.php", "putenv('" + _J(["API_", "TOKEN"]) + "=" + v + "');"),
         ("mysql -p", "a.sh", "mysql -u root -p" + v + " db"),
         ("curl -u", "a.sh", "curl -u admin:" + v + " https://x.invalid"),
+        ("positional PDO", "a.php", "new PDO($dsn, 'u', '" + v + "');"),
     ]
     # A "name" longer than any real one (letters of a wrapped secret around a secret word) is printed as
     # its length; a real-length name is printed as it is.
@@ -1573,6 +1625,19 @@ def selftest(verbose: bool = True) -> bool:
         text = decode_text(raw)
         check(f"{enc} text is decoded and its plant refused", text is not None and bool(scan(".env", text)[0]))
     check("a binary (a NUL early, no byte-order mark) is skipped", decode_text(b"\x89PNG\r\n\x1a\n\x00\x00") is None)
+    # TIER2 L295: binary by the share of NUL bytes, a PDF by its header, UTF-16 with no mark decoded.
+    for enc in ("utf-16-le", "utf-16-be"):
+        text = decode_text(body.encode(enc))
+        check(f"{enc} text with no byte-order mark is decoded and its plant refused",
+              text is not None and bool(scan(".env", text)[0]))
+    stray = decode_text(("# notes" + chr(0) + "\n" + body + "x = 1\n" * 300).encode("utf-8"))
+    check("a text file with one stray NUL is read and its plant refused",
+          stray is not None and bool(scan(".env", stray)[0]))
+    pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 9 >>\nstream\n" + body.encode("utf-8") + b"endstream\nendobj\n%%EOF\n"
+    check("a PDF with no NUL in its first bytes is a binary", decode_text(pdf) is None)
+    check("a text file that only opens with the PDF header's letters is still read",
+          decode_text(b"%PDF-notes\n" + body.encode("utf-8")) is not None)
+    check("a file that is one part in ten NUL is a binary", decode_text((b"abcdefghi" + bytes(1)) * 400) is None)
 
     if verbose:
         # Fails closed: with the output filter out of reach, a run refuses (exit 2) and prints nothing on
@@ -1702,15 +1767,38 @@ _BOMS = ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"), (b"\x
          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
 
+def _utf16_without_mark(sample: bytes) -> str | None:
+    """utf-16-le or utf-16-be when every second byte of the sample is NUL and the others are not."""
+    if len(sample) < 8:
+        return None
+    even, odd = sample[0::2], sample[1::2]
+    e, o = even.count(0) / len(even), odd.count(0) / len(odd)
+    if o >= 0.9 and e <= 0.05:
+        return "utf-16-le"
+    if e >= 0.9 and o <= 0.05:
+        return "utf-16-be"
+    return None
+
+
 def decode_text(raw: bytes) -> str | None:
-    """The text, decoded by its byte-order mark; None for a binary (a NUL in the first 8000 bytes of a
-    file with no byte-order mark). Residue: UTF-16 or UTF-32 text with no byte-order mark, and a text
-    file holding a stray NUL early on, are taken for binary (counted on the clean line)."""
+    """The text, decoded by its byte-order mark; None for a binary. TIER2 L295 (2026-12-19): a PDF is a
+    binary whatever its first bytes hold (its armoured streams read as hundreds of lines of text); UTF-16
+    with no mark is decoded when every second byte is NUL; and a file is a binary by the SHARE of NUL
+    bytes in its first 8000 (more than one in a thousand, and more than one), so one stray NUL no longer
+    hides a text file. Residue: UTF-32 with no mark is still taken for binary (counted on the clean line)."""
     for bom, enc in _BOMS:
         if raw.startswith(bom):
             return raw.decode(enc, "replace")
-    if b"\0" in raw[:8000]:
+    sample = raw[:8000]
+    if sample.startswith(b"%PDF-") and (b"endobj" in raw or b"%%EOF" in raw[-2048:]):
         return None
+    nuls = sample.count(0)
+    if nuls:
+        enc = _utf16_without_mark(sample[:len(sample) - len(sample) % 2])
+        if enc:
+            return raw.decode(enc, "replace")
+        if nuls > max(1, len(sample) // 1000):
+            return None
     return raw.decode("utf-8", "replace")
 
 
