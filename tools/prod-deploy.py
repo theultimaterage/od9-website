@@ -309,9 +309,9 @@ else:
     import subprocess
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _rl = os.path.join(_root, "dashboard", "includes", "rail-labels.php")
-    _wphp = "/mnt/c/tools/php84/php.exe"
+    _wphp = "/mnt/c/tools/php85/php.exe"
     if not os.path.exists(_wphp):
-        _wphp = r"C:\tools\php84\php.exe"
+        _wphp = r"C:\tools\php85\php.exe"
     if os.path.exists(_rl) and os.path.exists(_wphp):
         if _rl.startswith("/mnt/c/"):
             _rl = "C:/" + _rl[len("/mnt/c/"):]   # the Windows interpreter needs a Windows path
