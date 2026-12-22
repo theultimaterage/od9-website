@@ -69,5 +69,4 @@ curl_setopt_array($ch, [
     CURLOPT_CONNECTTIMEOUT => 1,
 ]);
 @curl_exec($ch);                               // fire-and-forget; best-effort analytics
-curl_close($ch);
 beacon_end();

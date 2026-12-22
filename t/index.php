@@ -43,7 +43,6 @@ if ($tid !== '') {
         CURLOPT_CONNECTTIMEOUT => 2,
     ]);
     curl_exec($ch);
-    curl_close($ch);
 }
 
 if ($type === 'click') {

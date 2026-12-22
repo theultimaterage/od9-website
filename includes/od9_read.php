@@ -204,7 +204,6 @@ function od9_read_remote(string $query, array $params) {
     $resp = curl_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $err = curl_error($ch);
-    curl_close($ch);
 
     if ($resp === false || $code !== 200) {
         error_log('[od9_read] remote ' . $query . ' http=' . $code . ' ' . $err);

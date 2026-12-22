@@ -76,7 +76,6 @@ curl_setopt_array($ch, [
 ]);
 $tokenResponse = curl_exec($ch);
 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
 
 if ($httpCode !== 200) {
     error_log("Discord token exchange failed: HTTP $httpCode - $tokenResponse");
@@ -100,7 +99,6 @@ curl_setopt_array($ch, [
 ]);
 $userResponse = curl_exec($ch);
 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
 
 if ($httpCode !== 200) {
     showError('Failed to fetch user info from Discord.', 'user_fetch');

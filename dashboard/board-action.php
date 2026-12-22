@@ -144,7 +144,6 @@ curl_setopt_array($ch, [
 $resp = curl_exec($ch);
 $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
 $cerr = curl_error($ch);
-curl_close($ch);
 
 $data = (is_string($resp) && $resp !== '') ? json_decode($resp, true) : null;
 

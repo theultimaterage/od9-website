@@ -70,7 +70,6 @@ curl_setopt_array($ch, [
 $resp = curl_exec($ch);
 $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
 $cerr = curl_error($ch);
-curl_close($ch);
 
 if ($resp === false || $code === 0) {
     error_log("[coach-ask] bot call failed: $cerr");
