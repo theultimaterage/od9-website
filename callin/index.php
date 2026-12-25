@@ -10,7 +10,7 @@
  * Two doors, one URL (2026-09-04):
  *   OPEN   -> 302 straight into the CURRENT guest room. Zero caller friction,
  *             exactly as before: click, mic permission, in the queue.
- *   CLOSED -> the landing page: the NEXT show (Wed/Fri/Sun 4 PM CT, dark days
+ *   CLOSED -> the landing page: the NEXT show (each day's own start, dark days
  *             honoured), a countdown, watch/Discord links, and — for the eager —
  *             the green room, where early callers sit invisible and inaudible
  *             until aired (CALLIN-RIG-SPEC §Phase 0).
@@ -18,9 +18,12 @@
  * Who decides open/closed: the bot (cogs/callin_door.py) publishes state.json
  * beside this file — open on the Stream Center's stream-start webhook, closed
  * on YouTube's actualEndTime or after CALLIN_OPEN_HOURS, overridable with
- * /callin open|close. state.json older than 2x its valid_for_min (bot down) is
- * ignored and the calendar decides: open from 15 min before a show until 3 h
- * after, closed otherwise.
+ * /callin open|close. state.json older than 2x its valid_for_min (bot down) no
+ * longer decides open or closed: the calendar does, open from 15 min before a
+ * show until 3 h after, closed otherwise. That calendar is the schedule in the
+ * last state the bot published (each show day with its own start, dark days
+ * left out, added days in), and past it Wed/Fri/Sun at the usual hour
+ * (includes/callin_schedule.php; TIER2 L586 item 5, 2026-12-25).
  *
  * Config: callin_secret.config.php (sibling, mode 600, gitignored via the
  * *_secret.config.php pattern — deployed by hand like pulse_secret):
@@ -40,12 +43,16 @@ if (file_exists($cfg)) {
 $target = defined('NCZ_CALLIN_GUEST_URL') ? (string)NCZ_CALLIN_GUEST_URL : '';
 $killed = ($target === '');
 
+require_once __DIR__ . '/../includes/callin_schedule.php';
+
 // ---- the bot's door state (see cogs/callin_door.py) --------------------------
-$state = null;
+$state = null;          // the bot's state, only while it is fresh: then it decides everything
+$lastState = null;      // the last state the bot published, however old: the calendar reads its schedule
 $stateFile = __DIR__ . '/state.json';
 if (is_readable($stateFile)) {
     $raw = json_decode((string)file_get_contents($stateFile), true);
     if (is_array($raw) && !empty($raw['generated_at'])) {
+        $lastState = $raw;
         $gen = strtotime((string)$raw['generated_at']);
         $ttl = (int)($raw['valid_for_min'] ?? 30) * 60 * 2;
         if ($gen !== false && (time() - $gen) <= $ttl) {
@@ -56,24 +63,6 @@ if (is_readable($stateFile)) {
 
 $tz = new DateTimeZone('America/Chicago');
 $now = new DateTimeImmutable('now', $tz);
-$showDays = (isset($state['show_days']) && is_array($state['show_days'])) ? $state['show_days'] : [2, 4, 6]; // Mon=0 … Sun=6
-$showHour = isset($state['show_hour_ct']) ? (int)$state['show_hour_ct'] : 16;
-
-/** Next SHOW_HOUR on a show day, from the calendar alone (no dark-day knowledge). */
-function od9_next_show(DateTimeImmutable $now, array $showDays, int $hour): ?DateTimeImmutable
-{
-    for ($d = 0; $d <= 21; $d++) {
-        $day = $now->modify('+' . $d . ' day')->setTime($hour, 0);
-        $wd = ((int)$day->format('N')) - 1;           // PHP N: Mon=1..Sun=7 -> Python weekday
-        if (!in_array($wd, $showDays, true)) {
-            continue;
-        }
-        if ($day > $now) {
-            return $day;
-        }
-    }
-    return null;
-}
 
 $next = null;
 $nextLabel = '';
@@ -92,7 +81,8 @@ if ($state !== null) {
         }
     }
 } else {
-    $next = od9_next_show($now, $showDays, $showHour);
+    // The bot is silent: its last schedule, then the usual calendar (includes/callin_schedule.php).
+    $next = od9_callin_next_show($now, $lastState);
 }
 if ($next !== null && $nextLabel === '') {
     $nextLabel = $next->format('l, M j') . ' · ' . $next->format('g:i A') . ' CT';
@@ -104,11 +94,7 @@ if (!$killed) {
     if ($state !== null) {
         $open = !empty($state['open']);
     } else {
-        $wd = ((int)$now->format('N')) - 1;
-        if (in_array($wd, $showDays, true)) {
-            $todayShow = $now->setTime($showHour, 0);
-            $open = ($now >= $todayShow->modify('-15 minutes')) && ($now <= $todayShow->modify('+3 hours'));
-        }
+        $open = od9_callin_calendar_open($now, $lastState);
     }
 }
 
